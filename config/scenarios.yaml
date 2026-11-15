@@ -1,0 +1,17 @@
+scenarios:
+  baseline:
+    obstacles: []
+  center_block:
+    obstacles:
+      - id: block_furrow_2
+        x_m: 4.45
+        y_m: 5.25
+        width_m: 0.75
+        height_m: 0.75
+  side_block:
+    obstacles:
+      - id: block_furrow_3
+        x_m: 7.3
+        y_m: 5.25
+        width_m: 0.8
+        height_m: 0.8

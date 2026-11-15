@@ -1,0 +1,140 @@
+#VRML_SIM R2025a utf8
+
+PROTO AgriAutobike [
+  field SFVec3f translation 0 0 0
+  field SFRotation rotation 0 0 1 0
+  field SFString controller "agri_autobike"
+] {
+  Robot {
+    translation IS translation
+    rotation IS rotation
+    controller IS controller
+    children [
+      Solid {
+        translation 0 0 0.28
+        children [
+          Shape {
+            appearance PBRAppearance { baseColor 0.16 0.28 0.12 roughness 0.9 }
+            geometry Box { size 0.65 0.45 0.28 }
+          }
+        ]
+        boundingObject Box { size 0.65 0.45 0.28 }
+        physics Physics { mass 18 }
+      }
+      HingeJoint {
+        jointParameters HingeJointParameters { axis 0 -1 0 anchor 0 0.23 0.12 }
+        device [
+          RotationalMotor { name "left wheel motor" maxTorque 30 }
+          PositionSensor { name "left wheel encoder" }
+        ]
+        endPoint Solid {
+          children [
+            Shape {
+              appearance PBRAppearance { baseColor 0.08 0.08 0.08 roughness 1 }
+              geometry Cylinder { radius 0.12 height 0.06 }
+            }
+          ]
+          boundingObject Cylinder { radius 0.12 height 0.06 }
+          physics Physics { mass 1 }
+        }
+      }
+      HingeJoint {
+        jointParameters HingeJointParameters { axis 0 -1 0 anchor 0 -0.23 0.12 }
+        device [
+          RotationalMotor { name "right wheel motor" maxTorque 30 }
+          PositionSensor { name "right wheel encoder" }
+        ]
+        endPoint Solid {
+          children [
+            Shape {
+              appearance PBRAppearance { baseColor 0.08 0.08 0.08 roughness 1 }
+              geometry Cylinder { radius 0.12 height 0.06 }
+            }
+          ]
+          boundingObject Cylinder { radius 0.12 height 0.06 }
+          physics Physics { mass 1 }
+        }
+      }
+      DistanceSensor {
+        translation 0.34 0 0.18
+        rotation 0 1 0 -1.570796
+        name "front range"
+        type "generic"
+        lookupTable [ 0 0 0, 4 4 0 ]
+      }
+      DistanceSensor {
+        translation -0.34 0 0.18
+        rotation 0 1 0 1.570796
+        name "rear range"
+        type "generic"
+        lookupTable [ 0 0 0, 4 4 0 ]
+      }
+      DistanceSensor {
+        translation 0 0.25 0.18
+        rotation 1 0 0 1.570796
+        name "left range"
+        type "generic"
+        lookupTable [ 0 0 0, 4 4 0 ]
+      }
+      DistanceSensor {
+        translation 0 -0.25 0.18
+        rotation 1 0 0 -1.570796
+        name "right range"
+        type "generic"
+        lookupTable [ 0 0 0, 4 4 0 ]
+      }
+      SliderJoint {
+        jointParameters SliderJointParameters { axis 0 0 1 minStop 0 maxStop 0.5 }
+        device [
+          LinearMotor { name "camera lift motor" minPosition 0 maxPosition 0.5 maxForce 80 }
+          PositionSensor { name "camera height sensor" }
+        ]
+        endPoint Solid {
+          translation 0 0 0.66
+          children [
+            HingeJoint {
+              jointParameters HingeJointParameters { axis 0 0 1 }
+              device [
+                RotationalMotor { name "camera yaw motor" minPosition -1.2 maxPosition 1.2 maxTorque 2 }
+                PositionSensor { name "camera yaw sensor" }
+              ]
+              endPoint Solid {
+                children [
+                  HingeJoint {
+                    jointParameters HingeJointParameters { axis 0 1 0 }
+                    device [
+                      RotationalMotor { name "camera pitch motor" minPosition -0.8 maxPosition 0.4 maxTorque 2 }
+                      PositionSensor { name "camera pitch sensor" }
+                    ]
+                    endPoint Solid {
+                      children [
+                        Camera {
+                          translation 0 0 0.12
+                          rotation 0 1 0 -0.25
+                          name "field camera"
+                          width 640
+                          height 480
+                          fieldOfView 1.0472
+                        }
+                        Shape {
+                          appearance PBRAppearance { baseColor 0.04 0.04 0.04 metalness 0.2 }
+                          geometry Box { size 0.16 0.12 0.08 }
+                        }
+                      ]
+                      boundingObject Box { size 0.16 0.12 0.08 }
+                      physics Physics { mass 0.3 }
+                    }
+                  }
+                ]
+                boundingObject Box { size 0.16 0.12 0.08 }
+                physics Physics { mass 0.2 }
+              }
+            }
+          ]
+          boundingObject Box { size 0.12 0.12 0.12 }
+          physics Physics { mass 0.2 }
+        }
+      }
+    ]
+  }
+}

@@ -1,0 +1,67 @@
+#VRML_SIM R2025a utf8
+EXTERNPROTO "protos/AgriAutobike.proto"
+DEF SCENARIO_SUPERVISOR Robot {
+  supervisor TRUE
+  controller "scenario_supervisor"
+  customData "baseline"
+}
+
+WorldInfo {
+  basicTimeStep 32
+  gravity 0 0 -9.81
+}
+Viewpoint {
+  position 6 5.25 19
+  orientation 1 0 0 0
+  fieldOfView 0.75
+}
+TexturedBackground { }
+TexturedBackgroundLight { }
+Solid {
+  translation 6 5.25 -0.1
+  children [
+    Shape {
+      appearance PBRAppearance { baseColor 0.35 0.43 0.26 roughness 1 }
+      geometry Box { size 12 10.5 0.2 }
+    }
+  ]
+  boundingObject Box { size 12 10.5 0.2 }
+  locked TRUE
+}
+DEF BLOCK_FURROW_2 Solid {
+  translation 0 0 -20
+  children [
+    Shape { appearance PBRAppearance { baseColor 0.75 0.12 0.08 roughness 0.8 } geometry Box { size 0.75 0.75 0.5 } }
+  ]
+  boundingObject Box { size 0.75 0.75 0.5 }
+  locked TRUE
+}
+DEF BLOCK_FURROW_3 Solid {
+  translation 0 0 -20
+  children [
+    Shape { appearance PBRAppearance { baseColor 0.75 0.12 0.08 roughness 0.8 } geometry Box { size 0.8 0.8 0.5 } }
+  ]
+  boundingObject Box { size 0.8 0.8 0.5 }
+  locked TRUE
+}
+DEF FIELD_BEDS Group {
+  children [
+    Transform { translation 1.6 5.25 0.015 children [ Shape { appearance PBRAppearance { baseColor 0.37 0.25 0.14 roughness 1 } geometry Box { size 1.05 6.3 0.03 } } ] }
+    Transform { translation 4.45 5.25 0.015 children [ Shape { appearance PBRAppearance { baseColor 0.37 0.25 0.14 roughness 1 } geometry Box { size 1.05 6.3 0.03 } } ] }
+    Transform { translation 7.3 5.25 0.015 children [ Shape { appearance PBRAppearance { baseColor 0.37 0.25 0.14 roughness 1 } geometry Box { size 1.05 6.3 0.03 } } ] }
+    Transform { translation 10.15 5.25 0.015 children [ Shape { appearance PBRAppearance { baseColor 0.37 0.25 0.14 roughness 1 } geometry Box { size 1.05 6.3 0.03 } } ] }
+  ]
+}
+Solid {
+  translation 0.6 9.9 0.04
+  children [ Shape { appearance PBRAppearance { baseColor 0.1 0.4 0.9 } geometry Cylinder { radius 0.25 height 0.08 } } ]
+}
+Solid {
+  translation 11.4 0.6 0.04
+  children [ Shape { appearance PBRAppearance { baseColor 0.9 0.2 0.1 } geometry Cylinder { radius 0.25 height 0.08 } } ]
+}
+DEF AGRI_AUTOBIKE AgriAutobike {
+  translation 0.6 9.9 0
+  rotation 0 0 1 -0.785398
+  controller "agri_autobike"
+}
