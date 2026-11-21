@@ -37,7 +37,7 @@ constexpr int PWM_RESOLUTION_BITS = 8;   // Duty range: 0..255
 constexpr uint32_t RPM_SAMPLE_TIME_US = 50000;      // 50 ms (20 Hz control loop)
 constexpr uint32_t TELEMETRY_INTERVAL_US = 50000;   // 50 ms (20 Hz Teleplot when plot=1)
 constexpr uint32_t HEARTBEAT_INTERVAL_MS = 500;     // 500 ms per-side pulse & load report
-constexpr uint32_t ENCODER_GLITCH_FILTER_US = 15;   // 15 us glitch filter (captures all Hall edges)
+constexpr uint32_t ENCODER_GLITCH_FILTER_US = 15;   // Ignore edges <15 us apart
 
 #ifndef DEBUG_PLOT
 #define DEBUG_PLOT 1
@@ -88,7 +88,7 @@ constexpr double PID_KI = 2.50;                // Integral boost under sustained
 constexpr double PID_KD = 0.03;                // Damping on measurement
 constexpr double PID_KFF = static_cast<double>(MOTOR_RUN_PWM) / PID_SETPOINT_RPM;
 constexpr int MOTOR_DEADZONE_PWM = 35;
-constexpr double RPM_LPF_ALPHA = 0.28;         // Smooth RPM filter (eliminates unloaded jitter)
+constexpr double RPM_LPF_ALPHA = 0.55;         // Responsive RPM filter (100ms response)
 
 constexpr double PID_INTEGRAL_LIMIT = 200.0;
 constexpr int PID_PWM_MIN = -255;
