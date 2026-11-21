@@ -119,6 +119,7 @@ struct MotorChannel {
   long encoderDelta;
   long lastEncoderCount;
   bool rpmValid;
+  bool hasEncoderFeedback;
   int oppositePolarityTicks;
 
   // Step-test metrics per motor
@@ -144,6 +145,12 @@ volatile unsigned long edgesB_ChA = 0;
 volatile unsigned long edgesB_ChB = 0;
 volatile int64_t lastEdgeTimeUsB = 0;
 portMUX_TYPE encoderMuxB = portMUX_INITIALIZER_UNLOCKED;
+
+// --- Background GPIO scanner for misplaced encoder wires on ESP32-S3 ---
+constexpr int kScanPins[] = {15, 16, 17, 18, 8, 3, 46, 9, 10, 11, 12, 13, 14, 40, 39, 38};
+constexpr int kScanPinCount = sizeof(kScanPins) / sizeof(kScanPins[0]);
+int lastScanLevel[kScanPinCount] = {0};
+unsigned long scanToggleCount[kScanPinCount] = {0};
 
 const double kInitialOpenLoopPwm =
     static_cast<double>(MOTOR_RUN_DIRECTION >= 0 ? MOTOR_RUN_PWM : -MOTOR_RUN_PWM);
@@ -181,6 +188,7 @@ MotorChannel motorA = {
     0.0,
     0,
     0,
+    false,
     false,
     0,
     0.0,
@@ -225,6 +233,7 @@ MotorChannel motorB = {
     0.0,
     0,
     0,
+    false,
     false,
     0,
     0.0,
@@ -275,9 +284,9 @@ const char *modeToString(ControlMode m) {
     case MODE_CALIBRATE:
       return "CALIBRATE";
     case MODE_OPEN_LOOP:
-      return "OPEN_LOOP";
+      return "OPEN_LOOP_70PCT";
     case MODE_PID:
-      return "PID_LOAD_TEST";
+      return "PID_70PCT_BASE";
     case MODE_AUTOTEST:
       return "AUTOTEST";
     case MODE_SELF_TEST:
@@ -311,6 +320,7 @@ void zeroEncoders(bool zeroA = true, bool zeroB = true) {
     portEXIT_CRITICAL(&encoderMuxA);
     motorA.lastEncoderCount = 0;
     motorA.encoderDelta = 0;
+    motorA.hasEncoderFeedback = false;
   }
   if (zeroB) {
     portENTER_CRITICAL(&encoderMuxB);
@@ -320,6 +330,10 @@ void zeroEncoders(bool zeroA = true, bool zeroB = true) {
     portEXIT_CRITICAL(&encoderMuxB);
     motorB.lastEncoderCount = 0;
     motorB.encoderDelta = 0;
+    motorB.hasEncoderFeedback = false;
+  }
+  for (int i = 0; i < kScanPinCount; ++i) {
+    scanToggleCount[i] = 0;
   }
 }
 
@@ -365,6 +379,24 @@ void IRAM_ATTR onEncoderBChBEdge() {
   portENTER_CRITICAL_ISR(&encoderMuxB);
   edgesB_ChB++;
   portEXIT_CRITICAL_ISR(&encoderMuxB);
+}
+
+void initCandidatePinScanner() {
+  for (int i = 0; i < kScanPinCount; ++i) {
+    pinMode(kScanPins[i], INPUT_PULLUP);
+    lastScanLevel[i] = gpio_get_level(static_cast<gpio_num_t>(kScanPins[i]));
+    scanToggleCount[i] = 0;
+  }
+}
+
+void pollCandidatePinScanner() {
+  for (int i = 0; i < kScanPinCount; ++i) {
+    const int lvl = gpio_get_level(static_cast<gpio_num_t>(kScanPins[i]));
+    if (lvl != lastScanLevel[i]) {
+      lastScanLevel[i] = lvl;
+      scanToggleCount[i]++;
+    }
+  }
 }
 
 // --- PWM Output Helpers ---
@@ -464,6 +496,9 @@ double applyDeadzone(const MotorChannel &m, double rawPwm, double targetRpm) {
 void sampleMotorRpm(MotorChannel &m, long currentCount, double dt) {
   m.encoderDelta = currentCount - m.lastEncoderCount;
   m.lastEncoderCount = currentCount;
+  if (labs(m.encoderDelta) >= 2 || labs(currentCount) >= 12) {
+    m.hasEncoderFeedback = true;
+  }
 
   if (isfinite(dt) && dt > 0.0 && m.countsPerRev > 0.0) {
     m.rpm = (static_cast<double>(m.encoderDelta) * m.encoderDirectionSign * 60.0) /
@@ -505,11 +540,29 @@ bool runMotorPid(MotorChannel &m, double dt) {
     }
   }
 
+  const double ffTerm = m.kff * m.setpointRpm;
+
+  // Before encoder pulses are detected, hold at the 70% default baseline
+  // (FF = +179/255 = 70.2%) instead of boosting to 96.5% (246).
+  if (!m.hasEncoderFeedback) {
+    m.lastFF = ffTerm;
+    m.lastP = 0.0;
+    m.lastI = 0.0;
+    m.lastD = 0.0;
+    m.integral = 0.0;
+    m.prevError = 0.0;
+    m.prevRpmFilt = 0.0;
+    const double baseLimited =
+        constrain(ffTerm, static_cast<double>(PID_PWM_MIN),
+                  static_cast<double>(PID_PWM_MAX));
+    setMotorOutput(m, baseLimited);
+    return true;
+  }
+
   const double error = m.setpointRpm - m.rpmFilt;
   const double dMeasurement = (m.rpmFilt - m.prevRpmFilt) / dt;
   const double pTerm = m.kp * error;
   const double dTerm = -m.kd * dMeasurement;
-  const double ffTerm = m.kff * m.setpointRpm;
 
   const double candidateIntegral = constrain(
       m.integral + m.ki * error * dt, -PID_INTEGRAL_LIMIT, PID_INTEGRAL_LIMIT);
@@ -654,17 +707,16 @@ const char *evaluateSideLoadStatus(const MotorChannel &m) {
   if (absPwm < 5.0) {
     return "DANG DUNG (PWM=0)";
   }
-  if (labs(m.encoderDelta) == 0 && fabs(m.rpmFilt) < 2.0 && absPwm >= 80.0) {
-    return "[!] CHUA CO XUNG ENC / KET BANH (Dang phat MAX xung PWM!)";
+  if (!m.hasEncoderFeedback) {
+    return "CHAY MAC DINH 70% (Chua co xung Enc -> Giu 70% = 179/255)";
   }
   if (controlMode == MODE_PID || controlMode == MODE_AUTOTEST) {
-    const double err = fabs(m.setpointRpm - m.rpmFilt);
-    const double pidBoost = fabs(m.lastP + m.lastI);
+    const double err = m.setpointRpm - m.rpmFilt;
     if (absPwm >= 245.0 && err > 15.0) {
       return ">>> [MAX XUNG 100%] LUC CAN RAT LON (Dang day 255/255!) <<<";
     }
-    if (pidBoost >= 35.0 || (err > 8.0 && absPwm > fabs(m.lastFF) + 25.0)) {
-      return ">>> CO LUC CAN -> PID DANG TANG XUNG PWM DE GIU TOC DO! <<<";
+    if ((m.lastP + m.lastI) >= 20.0 || (err > 6.0 && absPwm > fabs(m.lastFF) + 15.0)) {
+      return ">>> CO LUC CAN -> PID DANG TANG XUNG (>70%) DE GIU TOC DO! <<<";
     }
     return "ON DINH (Dang bam toc do muc tieu)";
   }
@@ -714,6 +766,21 @@ void printHeartbeat() {
              millis() / 1000.0, modeToString(controlMode), subState);
   printSidePulseReport(motorA, readEncoderCountA(), e4, e5, lvl4, lvl5, "IN1", "IN2");
   printSidePulseReport(motorB, readEncoderCountB(), e6, e7, lvl6, lvl7, "IN3", "IN4");
+
+  // If any other GPIO on the board is receiving encoder pulses, report it!
+  bool foundOtherPin = false;
+  for (int i = 0; i < kScanPinCount; ++i) {
+    if (scanToggleCount[i] >= 10) {
+      if (!foundOtherPin) {
+        dualPrintf("#   [GPIO SCANNER] Phat hien xung tren chan khac: ");
+        foundOtherPin = true;
+      }
+      dualPrintf("GPIO%d(%lu xung) ", kScanPins[i], scanToggleCount[i]);
+    }
+  }
+  if (foundOtherPin) {
+    dualPrintln("");
+  }
 }
 
 void printStatus() {
@@ -727,8 +794,9 @@ void printStatus() {
 
 void printHelp() {
   dualPrintln("# ---------------- ESP32-S3 DUAL JGB37-545 COMMANDS ----------------");
+  dualPrintln("# pct=X / pcta=X / pctb=X : Set power % (-100..100%, default 70%)");
+  dualPrintln("# pwm=X / pwma=X / pwmb=X : Open-loop PWM (-255..255, 70% = 179)");
   dualPrintln("# sp=X / spa=X / spb=X : Closed-loop PID RPM (test luc can!)");
-  dualPrintln("# pwm=X / pwma=X / pwmb=X : Open-loop PWM (-255..255) both/A/B");
   dualPrintln("# selftest             : Run CH1 Fwd/Rev -> CH2 Fwd/Rev -> Both test");
   dualPrintln("# stop / status / help : Stop motors, print status, or print help");
   dualPrintln("# zero                 : Zero BOTH encoders & stop motors for cal");
@@ -897,6 +965,7 @@ void calibrateMotorFromCounts(MotorChannel &m, long totalCounts, double turns) {
   }
   m.countsPerRev = static_cast<double>(labs(totalCounts)) / turns;
   m.encoderDirectionSign = (totalCounts >= 0) ? 1 : -1;
+  m.hasEncoderFeedback = true;
   dualPrintf(
       "# [CAL DONE Motor %s] Turns=%.2f | RawCounts=%ld -> CPR_%s = %.2f | DIR_%s = %+d\n"
       "#   Save in src/config.h: constexpr double ENCODER_%s_CPR_OVERRIDE = %.2f; "
@@ -1006,7 +1075,35 @@ void handleCommandLine(String line) {
     return;
   }
 
-  if (name == "kp" && value >= 0.0) {
+  if (name == "pct") {
+    const double pct = constrain(value, -100.0, 100.0);
+    const double p = lround((pct / 100.0) * 255.0);
+    motorA.openLoopPwm = motorB.openLoopPwm = p;
+    motorA.kff = motorB.kff = (fabs(motorA.setpointRpm) > 1.0)
+                                  ? (fabs(p) / fabs(motorA.setpointRpm))
+                                  : PID_KFF;
+    setMotorOutput(motorA, p);
+    setMotorOutput(motorB, p);
+    dualPrintf("# [OK] Default Power (A&B) = %.1f%% (PWM = %.0f/255)\n", pct, p);
+  } else if (name == "pcta") {
+    const double pct = constrain(value, -100.0, 100.0);
+    const double p = lround((pct / 100.0) * 255.0);
+    motorA.openLoopPwm = p;
+    motorA.kff = (fabs(motorA.setpointRpm) > 1.0)
+                     ? (fabs(p) / fabs(motorA.setpointRpm))
+                     : PID_KFF;
+    setMotorOutput(motorA, p);
+    dualPrintf("# [OK] Power Side A = %.1f%% (PWM = %.0f/255)\n", pct, p);
+  } else if (name == "pctb") {
+    const double pct = constrain(value, -100.0, 100.0);
+    const double p = lround((pct / 100.0) * 255.0);
+    motorB.openLoopPwm = p;
+    motorB.kff = (fabs(motorB.setpointRpm) > 1.0)
+                     ? (fabs(p) / fabs(motorB.setpointRpm))
+                     : PID_KFF;
+    setMotorOutput(motorB, p);
+    dualPrintf("# [OK] Power Side B = %.1f%% (PWM = %.0f/255)\n", pct, p);
+  } else if (name == "kp" && value >= 0.0) {
     motorA.kp = motorB.kp = value;
     dualPrintf("# [OK] kp (A&B) = %.4f\n", value);
   } else if (name == "kpa" && value >= 0.0) {
@@ -1091,7 +1188,8 @@ void handleCommandLine(String line) {
     controlMode = MODE_OPEN_LOOP;
     setMotorOutput(motorA, p);
     setMotorOutput(motorB, p);
-    dualPrintf("# [OK] MODE_OPEN_LOOP pwm (A&B) = %.0f\n", p);
+    dualPrintf("# [OK] MODE_OPEN_LOOP pwm (A&B) = %.0f (%.1f%%)\n", p,
+               (fabs(p) / 255.0) * 100.0);
   } else if (name == "pwma") {
     motorA.openLoopPwm = constrain(value, static_cast<double>(PID_PWM_MIN),
                                    static_cast<double>(PID_PWM_MAX));
@@ -1219,6 +1317,7 @@ void setup() {
   pinMode(ENCODER_A_CHB_PIN, INPUT_PULLUP);
   pinMode(ENCODER_B_CHA_PIN, INPUT_PULLUP);
   pinMode(ENCODER_B_CHB_PIN, INPUT_PULLUP);
+  initCandidatePinScanner();
 
   initMotorPwm(motorA);
   initMotorPwm(motorB);
@@ -1234,11 +1333,13 @@ void setup() {
   }
 
   dualPrintln("# ===================================================================");
-  dualPrintln("# ESP32-S3 + L298N + 2x JGB37-545 (12V 200RPM) PID Load-Resistance Test");
+  dualPrintln("# ESP32-S3 + L298N + 2x JGB37-545 (12V 200RPM) — 70% Default Power Test");
   dualPrintf("# SIDE A (CH1 OUT1/2): IN1=GPIO%d, IN2=GPIO%d | EncA=GPIO%d, GPIO%d\n",
              motorA.pinIn1, motorA.pinIn2, motorA.pinEncA, motorA.pinEncB);
   dualPrintf("# SIDE B (CH2 OUT3/4): IN3=GPIO%d, IN4=GPIO%d | EncB=GPIO%d, GPIO%d\n",
              motorB.pinIn1, motorB.pinIn2, motorB.pinEncA, motorB.pinEncB);
+  dualPrintf("# DEFAULT POWER: %.1f%% (PWM = %d / 255)\n",
+             MOTOR_DEFAULT_POWER_PCT, MOTOR_RUN_PWM);
   dualPrintln("# ===================================================================");
 
   printHelp();
@@ -1256,9 +1357,9 @@ void setup() {
              motorB.countsPerRev > 0.0) {
     controlMode = MODE_PID;
     dualPrintf(
-        "# [START] Running continuous PID Load Test at SP_A=%.1f RPM, SP_B=%.1f RPM.\n"
-        "# -> Apply hand resistance (luc can) to Wheel A or Wheel B and watch Xung PWM!\n",
-        motorA.setpointRpm, motorB.setpointRpm);
+        "# [START] Running at 70%% default power (PWM=%d/255, SP=%.1f RPM).\n"
+        "# -> Use 'pct=X' (e.g. pct=50, pct=70) to adjust power %% anytime!\n",
+        MOTOR_RUN_PWM, motorA.setpointRpm);
   } else {
     controlMode = MODE_OPEN_LOOP;
     setMotorOutput(motorA, motorA.openLoopPwm);
@@ -1269,6 +1370,7 @@ void setup() {
 void loop() {
   static TickType_t lastWakeTime = xTaskGetTickCount();
   pollSerialInput();
+  pollCandidatePinScanner();
   const uint32_t now = micros();
 
   if (static_cast<uint32_t>(now - lastRpmTimeUs) >= RPM_SAMPLE_TIME_US) {
