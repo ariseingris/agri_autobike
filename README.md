@@ -1,4 +1,4 @@
-# ESP32-S3 Dual-Motor Encoder Calibration & Speed PID Testbench (`2x JGB37-545 DC 12V 200RPM`)
+# ESP32-S3 (`N16R8`) Dual-Motor Bring-Up & PID Testbench (`2x JGB37-545 DC 12V 200RPM`)
 
 ## 1. Serial Port Permissions (Linux)
 ```bash
@@ -6,59 +6,56 @@ chmod +x setup_serial.sh
 ./setup_serial.sh
 ```
 
-## 2. Hardware Specifications & Wiring (`Motor A` + `Motor B`)
-- **Motors:** **2x JGB37-545 DC 12 V, rated no-load speed 200 RPM**
-  - **Gearbox ratio:** `30:1` (`ENCODER_GEAR_RATIO = 30.0`, 6,000 RPM 545 core stepped down to 200 RPM)
-  - **Hall Quadrature Encoders:** Defaulted to `16 PPR * 2x * 30 = 960.0` counts/rev (or `660.0` for 11 PPR / `780.0` for 13 PPR). Verify both wheels in 15 seconds via Serial (`zero` -> turn wheels -> `caldone=1`).
-  - **L298N Voltage Drop & Current Note:** Because the L298N BJT H-bridge drops ~1.8–2.2 V, a 12 V 200 RPM motor reaches ~165–180 RPM effective max no-load speed at `PWM = 255`. Keep closed-loop PID setpoints **$\le 150\text{ RPM}$**.
-- **Default Pinout in `src/config.h` (edit lines 13–23 to match your wiring):**
-  - **Motor A (Left / L298N OUT1 & OUT2, ENA jumper installed):**
-    - `L298N_IN1_PIN` = `GPIO8`
-    - `L298N_IN2_PIN` = `GPIO3` *(strapping pin — change to a safe GPIO like `10` if convenient)*
-    - `ENCODER_A_CHA_PIN` = `GPIO6`
-    - `ENCODER_A_CHB_PIN` = `GPIO7`
-  - **Motor B (Right / L298N OUT3 & OUT4, ENB jumper installed):**
-    - `L298N_IN3_PIN` = `GPIO46` *(strapping pin — change to a safe GPIO like `11` if convenient)*
-    - `L298N_IN4_PIN` = `GPIO9`
-    - `ENCODER_B_CHA_PIN` = `GPIO4`
-    - `ENCODER_B_CHB_PIN` = `GPIO5`
+## 2. Actual Hardware Pin Mapping (`src/config.h`)
+- **MCU:** ESP32-S3 DevKit (`N16R8`) with 2 USB-C ports (`USB` native CDC + `UART`/`COM` bridge).
+  - **Dual-USB Serial Mirroring:** Firmware outputs logs and accepts commands on **both** USB-C ports simultaneously (`Serial` = USB CDC, `Serial0` = UART0 on `GPIO43/44`) at `115200` baud.
+- **L298N Control Pins (Right header near `RX/TX/GND`: `GPIO 1, 2, 42, 41`):**
+  - *Note:* On ESP32-S3, UART0 is on `GPIO43/44` (not `GPIO 1/2`), and none of `GPIO 1, 2, 42, 41` are strapping pins or Octal-PSRAM pins (`GPIO 26..37`). No physical wire move is required.
+  - **Channel 1 (`OUT1, OUT2` / `ENA`):**
+    - `L298N_IN1_PIN` = `GPIO 1`
+    - `L298N_IN2_PIN` = `GPIO 2`
+    - `L298N_ENA_PIN` = `-1` *(Keep black `ENA` jumper installed on L298N; or set GPIO number if wired to ESP32)*
+  - **Channel 2 (`OUT3, OUT4` / `ENB`):**
+    - `L298N_IN3_PIN` = `GPIO 42`
+    - `L298N_IN4_PIN` = `GPIO 41`
+    - `L298N_ENB_PIN` = `-1` *(Keep black `ENB` jumper installed on L298N; or set GPIO number if wired to ESP32)*
+- **Encoder Pins (Left header: `GPIO 4, 5, 6, 7`):**
+  - **Encoder A:** `GPIO 4` (Phase A), `GPIO 5` (Phase B)
+  - **Encoder B:** `GPIO 6` (Phase A), `GPIO 7` (Phase B)
 
 ---
 
-## 3. Step-by-Step Calibration & Stability Test Procedure (No Reflash Needed)
+## 3. Automatic Boot Self-Test Routine (`MODE_SELF_TEST`)
 
-Open Serial Monitor or Teleplot at **115200 baud** (`Newline` enabled). Both motors boot safely **stopped** (`CALIBRATE` mode).
+Immediately after reset/upload (after a 2.0-second Serial stabilization countdown), the firmware automatically runs a 10-step hardware verification loop (`PWM = 180`):
+1. **Step 1 (`2.5 s`):** Channel 1 (`OUT1/2`, `GPIO 1/2`) **Forward** | Channel 2 Stop
+2. **Step 2 (`1.2 s`):** Both **Stop**
+3. **Step 3 (`2.5 s`):** Channel 1 (`OUT1/2`, `GPIO 1/2`) **Reverse** | Channel 2 Stop
+4. **Step 4 (`1.2 s`):** Both **Stop**
+5. **Step 5 (`2.5 s`):** Channel 2 (`OUT3/4`, `GPIO 42/41`) **Forward** | Channel 1 Stop
+6. **Step 6 (`1.2 s`):** Both **Stop**
+7. **Step 7 (`2.5 s`):** Channel 2 (`OUT3/4`, `GPIO 42/41`) **Reverse** | Channel 1 Stop
+8. **Step 8 (`1.2 s`):** Both **Stop**
+9. **Step 9 (`3.0 s`):** **Both Channel 1 & Channel 2 Forward**
+10. **Step 10 (`2.0 s`):** Prints `# [SELF-TEST DIAGNOSTIC SUMMARY]` (automatically checking whether both encoders count pulses and whether `EncA` and `EncB` are swapped relative to `CH1` and `CH2`), then repeats.
 
-### Step 1 — Calibrate Both Encoders by Hand
-1. Send `zero` (stops both motors and zeroes `enc_a` and `enc_b`).
-2. Turn **Wheel A** and **Wheel B** forward by hand **1 full revolution** (or **5 full revolutions**).
-3. Send `caldone=1` (or `caldone=5`).
-   - *(Or calibrate one wheel at a time with `zero` -> turn Wheel A -> `caldonea=1`, then `zero` -> turn Wheel B -> `caldoneb=1`).*
-   - Firmware prints measured `CPR_A`, `DIR_A`, `CPR_B`, `DIR_B` and the exact lines to paste into `src/config.h`.
-
-### Step 2 — Verify Open-Loop Spin & Polarity (`Motor A` and `Motor B`)
-1. Test Motor A alone: send `pwma=150` -> verify Wheel A spins forward and `>rpm_filt_a` is **positive** (if negative, send `dirflipa`).
-2. Test Motor B alone: send `pwmb=150` -> verify Wheel B spins forward and `>rpm_filt_b` is **positive** (if negative, send `dirflipb`).
-3. Test both together at max PWM: send `pwm=255` -> note max unloaded RPM of both wheels (~165–185 RPM), then send `stop`.
-
-### Step 3 — Closed-Loop PID & Automated Stability Test
-1. Send `sp=120` (or `spa=120` / `spb=120`) to run closed-loop PID on both wheels.
-2. Send `autotest` (tests both wheels together) or `autotesta` / `autotestb` (one wheel at a time) through the 5-stage profile (`0 -> 80 -> 140 -> 80 -> 0 RPM`).
-   - Firmware prints `# [STEP REPORT A]` and `# [STEP REPORT B]` at each step with steady-state mean RPM, steady-state error (`ss_err`), overshoot %, settling time (`settle`), and `PASS` / `CHECK_TUNING`.
+Every `500 ms`, a `# [HB ...]` heartbeat line prints current PWM duties (`IN[1,2,42,41]`), encoder counts (`cnt`), 50 ms deltas (`d`), filtered RPM (`rpm`), live pin logic levels (`lvl`), and individual edge counts (`edg`) on `GPIO 4, 5, 6, 7`.
 
 ---
 
-## 4. Serial Command Reference
+## 4. Interactive Serial Commands (115200 baud)
+
+Send any command to exit the self-test loop and control/calibrate the motors:
 
 | Command | Description |
 | :--- | :--- |
-| `help` / `status` / `stop` | Show command cheat-sheet, dual-motor status table, or stop both motors |
-| `zero` | Zero both encoder counts and stop both motors (`MODE_CALIBRATE`) |
-| `caldone=N` (`caldonea=N`, `caldoneb=N`) | Compute CPR & direction sign after `N` full hand turns (both / A / B) |
-| `cpr=X` (`cpra=X`, `cprb=X`) | Set output-shaft CPR directly for both, Motor A, or Motor B |
-| `dirflip` (`dirflipa`, `dirflipb`) | Flip encoder direction sign for both, Motor A, or Motor B |
-| `pwm=X` (`pwma=X`, `pwmb=X`) | Run open-loop at signed PWM `X` (`-255..255`) on both, Motor A, or Motor B |
-| `pid` / `sp=X` (`spa=X`, `spb=X`) | Run closed-loop PID at target RPM `X` on both, Motor A, or Motor B |
-| `kp=X` `ki=X` `kd=X` `ff=X` `dz=X` `alpha=X` | Tune PID for both motors (append `a` or `b` e.g. `kpa=`, `kpb=`, `ffa=`, `ffb=`, `dza=`, `dzb=` for per-wheel tuning) |
-| `autotest` (`autotesta`, `autotestb`, `step=X`) | Run 5-stage PID step test (`0 -> 80 -> 140 -> 80 -> 0 RPM`) on both / A / B |
-| `plot=1` / `plot=0` | Enable or disable 20 Hz Teleplot streaming |
+| `selftest` (or `test`) | Restart the automatic CH1/CH2 Forward-Stop-Reverse self-test loop |
+| `stop` / `status` / `help` | Stop both motors, print full status table, or print command cheat-sheet |
+| `zero` | Stop motors and zero both encoders to start hand CPR calibration |
+| `caldone=N` (`caldonea=N`, `caldoneb=N`) | Compute CPR & direction sign after turning wheels `N` full revolutions |
+| `pwm=X` (`pwma=X`, `pwmb=X`) | Run open-loop PWM `X` (`-255..255`) on both, Channel 1 (`A`), or Channel 2 (`B`) |
+| `sp=X` (`spa=X`, `spb=X`) | Run closed-loop PID at target RPM `X` (`<= 150 RPM`) on both, A, or B |
+| `dirflip` (`dirflipa`, `dirflipb`) | Flip encoder direction sign (`+1` <-> `-1`) |
+| `autotest` (`autotesta`, `autotestb`) | Run 5-stage PID step-response test (`0 -> 80 -> 140 -> 80 -> 0 RPM`) |
+| `hb=1` / `hb=0` | Enable or disable 500 ms human-readable Heartbeat logs (default `ON`) |
+| `plot=1` / `plot=0` | Enable or disable 20 Hz Teleplot graph streaming (default `OFF`) |

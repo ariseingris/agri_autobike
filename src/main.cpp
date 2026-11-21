@@ -4,17 +4,47 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <math.h>
+#include <stdarg.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "config.h"
+
+// Mirror output & input on BOTH ESP32-S3 USB-C ports (Native USB CDC + UART0)
+#if defined(ARDUINO_USB_MODE) && ARDUINO_USB_MODE && \
+    defined(ARDUINO_USB_CDC_ON_BOOT) && ARDUINO_USB_CDC_ON_BOOT
+#define DUAL_USB_UART_SERIAL 1
+#else
+#define DUAL_USB_UART_SERIAL 0
+#endif
+
+void dualPrintln(const char *msg) {
+  Serial.println(msg);
+#if DUAL_USB_UART_SERIAL
+  Serial0.println(msg);
+#endif
+}
+
+void dualPrintf(const char *fmt, ...) {
+  char buf[320];
+  va_list args;
+  va_start(args, fmt);
+  vsnprintf(buf, sizeof(buf), fmt, args);
+  va_end(args);
+  Serial.print(buf);
+#if DUAL_USB_UART_SERIAL
+  Serial0.print(buf);
+#endif
+}
 
 enum ControlMode : int {
   MODE_STOP = 0,
   MODE_CALIBRATE = 1,
   MODE_OPEN_LOOP = 2,
   MODE_PID = 3,
-  MODE_AUTOTEST = 4
+  MODE_AUTOTEST = 4,
+  MODE_SELF_TEST = 5
 };
 
 struct StepStage {
@@ -31,10 +61,32 @@ const StepStage kDefaultAutoTest[AUTOTEST_STAGE_COUNT] = {
     {0.0, 2000},
 };
 
+struct SelfTestStep {
+  const char *name;
+  int pwmCh1;
+  int pwmCh2;
+  uint32_t durationMs;
+};
+
+constexpr int SELFTEST_STEP_COUNT = 10;
+const SelfTestStep kSelfTestSeq[SELFTEST_STEP_COUNT] = {
+    {"1/10 CH1_FWD (OUT1/2: GPIO1=PWM, GPIO2=0)", SELF_TEST_PWM, 0, 2500},
+    {"2/10 STOP", 0, 0, 1200},
+    {"3/10 CH1_REV (OUT1/2: GPIO1=0, GPIO2=PWM)", -SELF_TEST_PWM, 0, 2500},
+    {"4/10 STOP", 0, 0, 1200},
+    {"5/10 CH2_FWD (OUT3/4: GPIO42=PWM, GPIO41=0)", 0, SELF_TEST_PWM, 2500},
+    {"6/10 STOP", 0, 0, 1200},
+    {"7/10 CH2_REV (OUT3/4: GPIO42=0, GPIO41=PWM)", 0, -SELF_TEST_PWM, 2500},
+    {"8/10 STOP", 0, 0, 1200},
+    {"9/10 BOTH_FWD (CH1 & CH2 Forward)", SELF_TEST_PWM, SELF_TEST_PWM, 3000},
+    {"10/10 SUMMARY & PAUSE", 0, 0, 2000},
+};
+
 struct MotorChannel {
   const char *label;
   int pinIn1;
   int pinIn2;
+  int pinEn;
   int pwmCh1;
   int pwmCh2;
   int pinEncA;
@@ -55,6 +107,8 @@ struct MotorChannel {
   double rpmFilt;
   double prevRpmFilt;
   double pwmCommand;
+  int lastDutyIn1;
+  int lastDutyIn2;
   double openLoopPwm;
   double integral;
   double prevError;
@@ -74,16 +128,19 @@ struct MotorChannel {
   int stageSteadySamples;
 };
 
-// --- Shared ISR state for Encoder A & Encoder B ---
+// --- Shared ISR state for Encoder A (GPIO 4/5) & Encoder B (GPIO 6/7) ---
 volatile long encoderCountA = 0;
+volatile unsigned long edgesA_ChA = 0;
+volatile unsigned long edgesA_ChB = 0;
 volatile int64_t lastEdgeTimeUsA = 0;
 portMUX_TYPE encoderMuxA = portMUX_INITIALIZER_UNLOCKED;
 
 volatile long encoderCountB = 0;
+volatile unsigned long edgesB_ChA = 0;
+volatile unsigned long edgesB_ChB = 0;
 volatile int64_t lastEdgeTimeUsB = 0;
 portMUX_TYPE encoderMuxB = portMUX_INITIALIZER_UNLOCKED;
 
-// --- Dual Motor Channels (Motor A = Left, Motor B = Right) ---
 const double kInitialOpenLoopPwm =
     static_cast<double>(MOTOR_RUN_DIRECTION >= 0 ? MOTOR_RUN_PWM : -MOTOR_RUN_PWM);
 
@@ -91,6 +148,7 @@ MotorChannel motorA = {
     "A",
     L298N_IN1_PIN,
     L298N_IN2_PIN,
+    L298N_ENA_PIN,
     PWM_CHANNEL_IN1,
     PWM_CHANNEL_IN2,
     ENCODER_A_CHA_PIN,
@@ -108,6 +166,8 @@ MotorChannel motorA = {
     0.0,
     0.0,
     0.0,
+    0,
+    0,
     kInitialOpenLoopPwm,
     0.0,
     0.0,
@@ -128,6 +188,7 @@ MotorChannel motorB = {
     "B",
     L298N_IN3_PIN,
     L298N_IN4_PIN,
+    L298N_ENB_PIN,
     PWM_CHANNEL_IN3,
     PWM_CHANNEL_IN4,
     ENCODER_B_CHA_PIN,
@@ -145,6 +206,8 @@ MotorChannel motorB = {
     0.0,
     0.0,
     0.0,
+    0,
+    0,
     kInitialOpenLoopPwm,
     0.0,
     0.0,
@@ -162,21 +225,36 @@ MotorChannel motorB = {
     0};
 
 // --- Global control & timing state ---
-ControlMode controlMode = MODE_CALIBRATE;
+ControlMode controlMode = MODE_SELF_TEST;
 double encoderPpr = ENCODER_PPR;
 double encoderGearRatio = ENCODER_GEAR_RATIO;
 double lpfAlpha = RPM_LPF_ALPHA;
 double lastPidDt = 0.0;
 uint32_t lastRpmTimeUs = 0;
 uint32_t lastTelemetryTimeUs = 0;
+uint32_t lastHeartbeatMs = 0;
 bool teleplotEnabled = (DEBUG_PLOT != 0);
+bool heartbeatEnabled = true;
 
+// --- Self-test state & diagnostics ---
+int selfTestStepIdx = 0;
+uint32_t selfTestStepStartMs = 0;
+long selfTestStepStartEncA = 0;
+long selfTestStepStartEncB = 0;
+long ch1FwdDeltaEncA = 0, ch1FwdDeltaEncB = 0;
+long ch1RevDeltaEncA = 0, ch1RevDeltaEncB = 0;
+long ch2FwdDeltaEncA = 0, ch2FwdDeltaEncB = 0;
+long ch2RevDeltaEncA = 0, ch2RevDeltaEncB = 0;
+
+// --- Automated PID step-test state ---
 StepStage activeAutoTest[AUTOTEST_STAGE_COUNT];
 int autoTestStageIdx = 0;
 uint32_t stageStartMs = 0;
 
-char serialBuf[96];
-size_t serialBufLen = 0;
+char serialBufUsb[96];
+size_t serialBufUsbLen = 0;
+char serialBufUart[96];
+size_t serialBufUartLen = 0;
 
 const char *modeToString(ControlMode m) {
   switch (m) {
@@ -190,6 +268,8 @@ const char *modeToString(ControlMode m) {
       return "PID";
     case MODE_AUTOTEST:
       return "AUTOTEST";
+    case MODE_SELF_TEST:
+      return "SELF_TEST";
     default:
       return "UNKNOWN";
   }
@@ -210,14 +290,12 @@ long readEncoderCountB() {
   return c;
 }
 
-long readMotorEncoderCount(const MotorChannel &m) {
-  return (m.label[0] == 'A') ? readEncoderCountA() : readEncoderCountB();
-}
-
 void zeroEncoders(bool zeroA = true, bool zeroB = true) {
   if (zeroA) {
     portENTER_CRITICAL(&encoderMuxA);
     encoderCountA = 0;
+    edgesA_ChA = 0;
+    edgesA_ChB = 0;
     portEXIT_CRITICAL(&encoderMuxA);
     motorA.lastEncoderCount = 0;
     motorA.encoderDelta = 0;
@@ -225,6 +303,8 @@ void zeroEncoders(bool zeroA = true, bool zeroB = true) {
   if (zeroB) {
     portENTER_CRITICAL(&encoderMuxB);
     encoderCountB = 0;
+    edgesB_ChA = 0;
+    edgesB_ChB = 0;
     portEXIT_CRITICAL(&encoderMuxB);
     motorB.lastEncoderCount = 0;
     motorB.encoderDelta = 0;
@@ -243,6 +323,13 @@ void IRAM_ATTR onEncoderAChange() {
   const int chB = gpio_get_level(static_cast<gpio_num_t>(ENCODER_A_CHB_PIN));
   portENTER_CRITICAL_ISR(&encoderMuxA);
   encoderCountA += (chA == chB) ? 1 : -1;
+  edgesA_ChA++;
+  portEXIT_CRITICAL_ISR(&encoderMuxA);
+}
+
+void IRAM_ATTR onEncoderAChBEdge() {
+  portENTER_CRITICAL_ISR(&encoderMuxA);
+  edgesA_ChB++;
   portEXIT_CRITICAL_ISR(&encoderMuxA);
 }
 
@@ -258,11 +345,22 @@ void IRAM_ATTR onEncoderBChange() {
   const int chB = gpio_get_level(static_cast<gpio_num_t>(ENCODER_B_CHB_PIN));
   portENTER_CRITICAL_ISR(&encoderMuxB);
   encoderCountB += (chA == chB) ? 1 : -1;
+  edgesB_ChA++;
+  portEXIT_CRITICAL_ISR(&encoderMuxB);
+}
+
+void IRAM_ATTR onEncoderBChBEdge() {
+  portENTER_CRITICAL_ISR(&encoderMuxB);
+  edgesB_ChB++;
   portEXIT_CRITICAL_ISR(&encoderMuxB);
 }
 
 // --- PWM Output Helpers ---
-void initMotorPwm(const MotorChannel &m) {
+void initMotorPwm(MotorChannel &m) {
+  if (m.pinEn >= 0) {
+    pinMode(m.pinEn, OUTPUT);
+    digitalWrite(m.pinEn, HIGH);
+  }
 #if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
   ledcAttach(m.pinIn1, PWM_FREQUENCY_HZ, PWM_RESOLUTION_BITS);
   ledcAttach(m.pinIn2, PWM_FREQUENCY_HZ, PWM_RESOLUTION_BITS);
@@ -276,11 +374,16 @@ void initMotorPwm(const MotorChannel &m) {
   ledcWrite(m.pwmCh1, 0);
   ledcWrite(m.pwmCh2, 0);
 #endif
+  m.lastDutyIn1 = 0;
+  m.lastDutyIn2 = 0;
 }
 
-void writeMotorPwm(const MotorChannel &m, int duty1, int duty2) {
+void writeMotorPwm(MotorChannel &m, int duty1, int duty2) {
   duty1 = constrain(duty1, 0, PID_PWM_MAX);
   duty2 = constrain(duty2, 0, PID_PWM_MAX);
+  if (m.pinEn >= 0) {
+    digitalWrite(m.pinEn, HIGH);
+  }
 #if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
   ledcWrite(m.pinIn1, duty1);
   ledcWrite(m.pinIn2, duty2);
@@ -288,6 +391,8 @@ void writeMotorPwm(const MotorChannel &m, int duty1, int duty2) {
   ledcWrite(m.pwmCh1, duty1);
   ledcWrite(m.pwmCh2, duty2);
 #endif
+  m.lastDutyIn1 = duty1;
+  m.lastDutyIn2 = duty2;
 }
 
 void setMotorOutput(MotorChannel &m, double command) {
@@ -375,7 +480,6 @@ bool runMotorPid(MotorChannel &m, double dt) {
     return false;
   }
 
-  // Clean stop when setpoint is 0 RPM and wheel has nearly stopped
   if (fabs(m.setpointRpm) < 0.5) {
     m.integral *= 0.7;
     if (fabs(m.rpmFilt) < 8.0) {
@@ -420,18 +524,15 @@ bool runMotorPid(MotorChannel &m, double dt) {
   m.prevRpmFilt = m.rpmFilt;
   setMotorOutput(m, limited);
 
-  // Automatic feedback polarity fault guard per motor
   if ((limited >= 90.0 && m.rpmFilt < -20.0) ||
       (limited <= -90.0 && m.rpmFilt > 20.0)) {
     m.oppositePolarityTicks++;
     if (m.oppositePolarityTicks >= 10) {
       resetAllPidAndStop(MODE_STOP);
-      Serial.printf(
-          "# [FAULT Motor %s] Positive feedback detected (RPM sign opposite to PWM)!\n",
-          m.label);
-      Serial.printf(
+      dualPrintf(
+          "# [FAULT Motor %s] Positive feedback detected (RPM sign opposite to PWM)!\n"
           "# [FIX Motor %s]   Send 'dirflip%c' over Serial, then retry.\n",
-          m.label, (m.label[0] == 'A') ? 'a' : 'b');
+          m.label, m.label, (m.label[0] == 'A') ? 'a' : 'b');
       return false;
     }
   } else {
@@ -441,47 +542,190 @@ bool runMotorPid(MotorChannel &m, double dt) {
   return true;
 }
 
-void printStatus() {
-  Serial.println("# ===================================================================");
-  Serial.printf("# MODE: %s | LPF_ALPHA: %.2f | DT: %.4f s\n",
-                modeToString(controlMode), lpfAlpha, lastPidDt);
-  Serial.printf(
-      "# MOTOR A [IN1=%d IN2=%d EncA=%d EncB=%d]: CPR=%.2f DIR=%+d VALID=%d\n"
-      "#   Count=%ld Delta=%ld | RPM=%.2f Filt=%.2f | SP=%.1f PWM=%.0f OpenPWM=%.0f\n"
-      "#   PID_A: kp=%.3f ki=%.3f kd=%.3f ff=%.3f dz=%d int=%.1f\n",
+// --- Self-Test Routine (Forward -> Stop -> Reverse per Channel + Summary) ---
+void beginSelfTestStep(int idx) {
+  selfTestStepIdx = idx;
+  selfTestStepStartMs = millis();
+  selfTestStepStartEncA = readEncoderCountA();
+  selfTestStepStartEncB = readEncoderCountB();
+
+  const SelfTestStep &st = kSelfTestSeq[idx];
+  setMotorOutput(motorA, st.pwmCh1);
+  setMotorOutput(motorB, st.pwmCh2);
+
+  dualPrintf(
+      "# [SELF-TEST] >>> Step %s | IN1(GPIO%d)=%d IN2(GPIO%d)=%d | "
+      "IN3(GPIO%d)=%d IN4(GPIO%d)=%d\n",
+      st.name, motorA.pinIn1, motorA.lastDutyIn1, motorA.pinIn2,
+      motorA.lastDutyIn2, motorB.pinIn1, motorB.lastDutyIn1, motorB.pinIn2,
+      motorB.lastDutyIn2);
+}
+
+void printSelfTestSummary() {
+  dualPrintln("# ==================== SELF-TEST DIAGNOSTIC SUMMARY ====================");
+  dualPrintf(
+      "# 1) When CH1 (OUT1/2, GPIO%d/%d) ran:\n"
+      "#    - CH1_FWD: EncA(GPIO%d/%d) delta = %+ld | EncB(GPIO%d/%d) delta = %+ld\n"
+      "#    - CH1_REV: EncA(GPIO%d/%d) delta = %+ld | EncB(GPIO%d/%d) delta = %+ld\n",
       motorA.pinIn1, motorA.pinIn2, motorA.pinEncA, motorA.pinEncB,
-      motorA.countsPerRev, motorA.encoderDirectionSign, motorA.rpmValid ? 1 : 0,
+      ch1FwdDeltaEncA, motorB.pinEncA, motorB.pinEncB, ch1FwdDeltaEncB,
+      motorA.pinEncA, motorA.pinEncB, ch1RevDeltaEncA, motorB.pinEncA,
+      motorB.pinEncB, ch1RevDeltaEncB);
+  dualPrintf(
+      "# 2) When CH2 (OUT3/4, GPIO%d/%d) ran:\n"
+      "#    - CH2_FWD: EncA(GPIO%d/%d) delta = %+ld | EncB(GPIO%d/%d) delta = %+ld\n"
+      "#    - CH2_REV: EncA(GPIO%d/%d) delta = %+ld | EncB(GPIO%d/%d) delta = %+ld\n",
+      motorB.pinIn1, motorB.pinIn2, motorA.pinEncA, motorA.pinEncB,
+      ch2FwdDeltaEncA, motorB.pinEncA, motorB.pinEncB, ch2FwdDeltaEncB,
+      motorA.pinEncA, motorA.pinEncB, ch2RevDeltaEncA, motorB.pinEncA,
+      motorB.pinEncB, ch2RevDeltaEncB);
+
+  const long ch1TotalA = labs(ch1FwdDeltaEncA) + labs(ch1RevDeltaEncA);
+  const long ch1TotalB = labs(ch1FwdDeltaEncB) + labs(ch1RevDeltaEncB);
+  const long ch2TotalA = labs(ch2FwdDeltaEncA) + labs(ch2RevDeltaEncA);
+  const long ch2TotalB = labs(ch2FwdDeltaEncB) + labs(ch2RevDeltaEncB);
+
+  if (ch1TotalA < 5 && ch1TotalB > 20 && ch2TotalB < 5 && ch2TotalA > 20) {
+    dualPrintln(
+        "# [DIAGNOSIS] EncA(GPIO4/5) and EncB(GPIO6/7) appear SWAPPED relative to "
+        "CH1(OUT1/2) and CH2(OUT3/4)! Swap ENCODER_A and ENCODER_B pins in config.h.");
+  } else {
+    if (ch1TotalA < 5 && ch1TotalB < 5) {
+      dualPrintln(
+          "# [WARN CH1] No encoder pulses detected during CH1 run! Check ENA jumper "
+          "on L298N, OUT1/OUT2 motor wires, and encoder 3.3V/GND.");
+    }
+    if (ch2TotalA < 5 && ch2TotalB < 5) {
+      dualPrintln(
+          "# [WARN CH2] No encoder pulses detected during CH2 run! Check ENB jumper "
+          "on L298N, OUT3/OUT4 motor wires, and encoder 3.3V/GND.");
+    }
+  }
+  dualPrintln("# -> Type 'stop', 'zero', 'pwm=150', 'sp=120', or 'autotest' anytime.");
+  dualPrintln("# ======================================================================");
+}
+
+void startSelfTest() {
+  resetMotorPidState(motorA);
+  resetMotorPidState(motorB);
+  controlMode = MODE_SELF_TEST;
+  ch1FwdDeltaEncA = ch1FwdDeltaEncB = 0;
+  ch1RevDeltaEncA = ch1RevDeltaEncB = 0;
+  ch2FwdDeltaEncA = ch2FwdDeltaEncB = 0;
+  ch2RevDeltaEncA = ch2RevDeltaEncB = 0;
+  dualPrintln("# [SELF-TEST] Starting hardware verification loop (CH1 -> CH2 -> BOTH)...");
+  beginSelfTestStep(0);
+}
+
+void updateSelfTest() {
+  if (controlMode != MODE_SELF_TEST) {
+    return;
+  }
+  const uint32_t elapsedMs = millis() - selfTestStepStartMs;
+  const SelfTestStep &st = kSelfTestSeq[selfTestStepIdx];
+  setMotorOutput(motorA, st.pwmCh1);
+  setMotorOutput(motorB, st.pwmCh2);
+
+  if (elapsedMs >= st.durationMs) {
+    const long dA = readEncoderCountA() - selfTestStepStartEncA;
+    const long dB = readEncoderCountB() - selfTestStepStartEncB;
+    if (selfTestStepIdx == 0) {
+      ch1FwdDeltaEncA = dA;
+      ch1FwdDeltaEncB = dB;
+    } else if (selfTestStepIdx == 2) {
+      ch1RevDeltaEncA = dA;
+      ch1RevDeltaEncB = dB;
+    } else if (selfTestStepIdx == 4) {
+      ch2FwdDeltaEncA = dA;
+      ch2FwdDeltaEncB = dB;
+    } else if (selfTestStepIdx == 6) {
+      ch2RevDeltaEncA = dA;
+      ch2RevDeltaEncB = dB;
+    } else if (selfTestStepIdx == 8) {
+      printSelfTestSummary();
+    }
+
+    const int nextIdx = (selfTestStepIdx + 1) % SELFTEST_STEP_COUNT;
+    beginSelfTestStep(nextIdx);
+  }
+}
+
+void printHeartbeat() {
+  const int lvl4 = gpio_get_level(static_cast<gpio_num_t>(ENCODER_A_CHA_PIN));
+  const int lvl5 = gpio_get_level(static_cast<gpio_num_t>(ENCODER_A_CHB_PIN));
+  const int lvl6 = gpio_get_level(static_cast<gpio_num_t>(ENCODER_B_CHA_PIN));
+  const int lvl7 = gpio_get_level(static_cast<gpio_num_t>(ENCODER_B_CHB_PIN));
+
+  unsigned long e4, e5, e6, e7;
+  portENTER_CRITICAL(&encoderMuxA);
+  e4 = edgesA_ChA;
+  e5 = edgesA_ChB;
+  portEXIT_CRITICAL(&encoderMuxA);
+  portENTER_CRITICAL(&encoderMuxB);
+  e6 = edgesB_ChA;
+  e7 = edgesB_ChB;
+  portEXIT_CRITICAL(&encoderMuxB);
+
+  const char *subState =
+      (controlMode == MODE_SELF_TEST) ? kSelfTestSeq[selfTestStepIdx].name : "";
+
+  dualPrintf(
+      "# [HB t=%.1fs] %s %s | IN[%d,%d,%d,%d]=[%d,%d,%d,%d] | "
+      "EncA(%d,%d): cnt=%ld d=%ld rpm=%.1f lvl=%d/%d edg=%lu/%lu | "
+      "EncB(%d,%d): cnt=%ld d=%ld rpm=%.1f lvl=%d/%d edg=%lu/%lu\n",
+      millis() / 1000.0, modeToString(controlMode), subState, motorA.pinIn1,
+      motorA.pinIn2, motorB.pinIn1, motorB.pinIn2, motorA.lastDutyIn1,
+      motorA.lastDutyIn2, motorB.lastDutyIn1, motorB.lastDutyIn2,
+      motorA.pinEncA, motorA.pinEncB, readEncoderCountA(), motorA.encoderDelta,
+      motorA.rpmFilt, lvl4, lvl5, e4, e5, motorB.pinEncA, motorB.pinEncB,
+      readEncoderCountB(), motorB.encoderDelta, motorB.rpmFilt, lvl6, lvl7, e6,
+      e7);
+}
+
+void printStatus() {
+  dualPrintln("# ===================================================================");
+  dualPrintf("# MODE: %s | LPF_ALPHA: %.2f | DT: %.4f s | HB=%d PLOT=%d\n",
+             modeToString(controlMode), lpfAlpha, lastPidDt,
+             heartbeatEnabled ? 1 : 0, teleplotEnabled ? 1 : 0);
+  dualPrintf(
+      "# CH1 / MOTOR A [IN1=GPIO%d IN2=GPIO%d ENA=%d | EncA=GPIO%d EncB=GPIO%d]:\n"
+      "#   CPR=%.2f DIR=%+d | Count=%ld Delta=%ld | RPM=%.2f Filt=%.2f | SP=%.1f PWM=%.0f (IN1=%d,IN2=%d)\n"
+      "#   PID_A: kp=%.3f ki=%.3f kd=%.3f ff=%.3f dz=%d int=%.1f\n",
+      motorA.pinIn1, motorA.pinIn2, motorA.pinEn, motorA.pinEncA,
+      motorA.pinEncB, motorA.countsPerRev, motorA.encoderDirectionSign,
       readEncoderCountA(), motorA.encoderDelta, motorA.rpm, motorA.rpmFilt,
-      motorA.setpointRpm, motorA.pwmCommand, motorA.openLoopPwm, motorA.kp,
-      motorA.ki, motorA.kd, motorA.kff, motorA.deadzonePwm, motorA.integral);
-  Serial.printf(
-      "# MOTOR B [IN3=%d IN4=%d EncA=%d EncB=%d]: CPR=%.2f DIR=%+d VALID=%d\n"
-      "#   Count=%ld Delta=%ld | RPM=%.2f Filt=%.2f | SP=%.1f PWM=%.0f OpenPWM=%.0f\n"
+      motorA.setpointRpm, motorA.pwmCommand, motorA.lastDutyIn1,
+      motorA.lastDutyIn2, motorA.kp, motorA.ki, motorA.kd, motorA.kff,
+      motorA.deadzonePwm, motorA.integral);
+  dualPrintf(
+      "# CH2 / MOTOR B [IN3=GPIO%d IN4=GPIO%d ENB=%d | EncA=GPIO%d EncB=GPIO%d]:\n"
+      "#   CPR=%.2f DIR=%+d | Count=%ld Delta=%ld | RPM=%.2f Filt=%.2f | SP=%.1f PWM=%.0f (IN3=%d,IN4=%d)\n"
       "#   PID_B: kp=%.3f ki=%.3f kd=%.3f ff=%.3f dz=%d int=%.1f\n",
-      motorB.pinIn1, motorB.pinIn2, motorB.pinEncA, motorB.pinEncB,
-      motorB.countsPerRev, motorB.encoderDirectionSign, motorB.rpmValid ? 1 : 0,
+      motorB.pinIn1, motorB.pinIn2, motorB.pinEn, motorB.pinEncA,
+      motorB.pinEncB, motorB.countsPerRev, motorB.encoderDirectionSign,
       readEncoderCountB(), motorB.encoderDelta, motorB.rpm, motorB.rpmFilt,
-      motorB.setpointRpm, motorB.pwmCommand, motorB.openLoopPwm, motorB.kp,
-      motorB.ki, motorB.kd, motorB.kff, motorB.deadzonePwm, motorB.integral);
-  Serial.println("# ===================================================================");
+      motorB.setpointRpm, motorB.pwmCommand, motorB.lastDutyIn1,
+      motorB.lastDutyIn2, motorB.kp, motorB.ki, motorB.kd, motorB.kff,
+      motorB.deadzonePwm, motorB.integral);
+  dualPrintln("# ===================================================================");
 }
 
 void printHelp() {
-  Serial.println("# ---------------- DUAL JGB37-545 SERIAL COMMANDS ----------------");
-  Serial.println("# status / help / stop : Show status, command list, or stop both");
-  Serial.println("# zero                 : Zero BOTH encoders & stop motors for cal");
-  Serial.println("# caldone=N            : Calibrate CPR & sign after N hand turns");
-  Serial.println("# caldonea=N / caldoneb=N : Calibrate only Motor A or Motor B");
-  Serial.println("# cpr=X / cpra=X / cprb=X : Set CPR for both, Motor A, or Motor B");
-  Serial.println("# dirflip / dirflipa / dirflipb : Flip encoder direction sign");
-  Serial.println("# pwm=X / pwma=X / pwmb=X : Open-loop PWM (-255..255) both/A/B");
-  Serial.println("# pid / sp=X / spa=X / spb=X : Closed-loop PID RPM both/A/B");
-  Serial.println("# kp=X ki=X kd=X ff=X dz=X alpha=X : Tune PID for both motors");
-  Serial.println("# (or suffix a/b: kpa=X kpb=X kia=X kib=X ffa=X ffb=X dza=X dzb=X)");
-  Serial.println("# autotest / autotesta / autotestb : 5-stage PID step test");
-  Serial.println("# step=X               : Custom step test around X RPM on both");
-  Serial.println("# plot=1 / plot=0      : Enable/disable 20 Hz Teleplot stream");
-  Serial.println("# ----------------------------------------------------------------");
+  dualPrintln("# ---------------- ESP32-S3 DUAL JGB37-545 COMMANDS ----------------");
+  dualPrintln("# selftest             : Run CH1 Fwd/Rev -> CH2 Fwd/Rev -> Both test");
+  dualPrintln("# stop / status / help : Stop motors, print status, or print help");
+  dualPrintln("# zero                 : Zero BOTH encoders & stop motors for cal");
+  dualPrintln("# caldone=N            : Calibrate CPR & sign after N hand turns");
+  dualPrintln("# caldonea=N / caldoneb=N : Calibrate only Motor A or Motor B");
+  dualPrintln("# cpr=X / cpra=X / cprb=X : Set CPR for both, Motor A, or Motor B");
+  dualPrintln("# dirflip / dirflipa / dirflipb : Flip encoder direction sign");
+  dualPrintln("# pwm=X / pwma=X / pwmb=X : Open-loop PWM (-255..255) both/A/B");
+  dualPrintln("# pid / sp=X / spa=X / spb=X : Closed-loop PID RPM both/A/B");
+  dualPrintln("# kp=X ki=X kd=X ff=X dz=X alpha=X : Tune PID for both motors");
+  dualPrintln("# autotest / autotesta / autotestb : 5-stage PID step test");
+  dualPrintln("# hb=1 / hb=0          : Enable/disable 500ms Heartbeat text log");
+  dualPrintln("# plot=1 / plot=0      : Enable/disable 20Hz Teleplot stream");
+  dualPrintln("# ------------------------------------------------------------------");
 }
 
 void initMotorStageMetrics(MotorChannel &m, double target) {
@@ -507,10 +751,10 @@ void beginAutoTestStage(int idx) {
   initMotorStageMetrics(motorA, target);
   initMotorStageMetrics(motorB, target);
 
-  Serial.printf("# [AUTOTEST] Stage %d/%d -> target=%.1f RPM for %lu ms (A=%d, B=%d)\n",
-                idx + 1, AUTOTEST_STAGE_COUNT, target,
-                static_cast<unsigned long>(activeAutoTest[idx].durationMs),
-                motorA.activeInTest ? 1 : 0, motorB.activeInTest ? 1 : 0);
+  dualPrintf("# [AUTOTEST] Stage %d/%d -> target=%.1f RPM for %lu ms (A=%d, B=%d)\n",
+             idx + 1, AUTOTEST_STAGE_COUNT, target,
+             static_cast<unsigned long>(activeAutoTest[idx].durationMs),
+             motorA.activeInTest ? 1 : 0, motorB.activeInTest ? 1 : 0);
 }
 
 void reportMotorStage(const MotorChannel &m, uint32_t durationMs) {
@@ -540,7 +784,7 @@ void reportMotorStage(const MotorChannel &m, uint32_t durationMs) {
   const bool passSettling =
       m.stageCurrentlySettled && (m.stageSettledTimeMs <= 1500);
 
-  Serial.printf(
+  dualPrintf(
       "# [STEP REPORT %s] Stage %d (%.0f -> %.0f RPM): mean=%.1f RPM | "
       "ss_err=%.2f RPM | overshoot=%.1f%% | settle=%lu ms | %s\n",
       m.label, autoTestStageIdx + 1, m.stagePrevTargetRpm, target,
@@ -583,7 +827,7 @@ void updateMotorStageMetrics(MotorChannel &m, uint32_t elapsedMs,
 void startAutoTest(bool testA, bool testB, double customStepRpm = -1.0) {
   if ((testA && motorA.countsPerRev <= 0.0) ||
       (testB && motorB.countsPerRev <= 0.0)) {
-    Serial.println("# [ERR] Cannot run autotest while CPR <= 0. Calibrate CPR first!");
+    dualPrintln("# [ERR] Cannot run autotest while CPR <= 0. Calibrate CPR first!");
     return;
   }
   for (int i = 0; i < AUTOTEST_STAGE_COUNT; ++i) {
@@ -601,8 +845,8 @@ void startAutoTest(bool testA, bool testB, double customStepRpm = -1.0) {
   resetMotorPidState(motorA);
   resetMotorPidState(motorB);
   controlMode = MODE_AUTOTEST;
-  Serial.printf("# [AUTOTEST] Starting 5-stage step test (MotorA=%s, MotorB=%s)...\n",
-                testA ? "ON" : "OFF", testB ? "ON" : "OFF");
+  dualPrintf("# [AUTOTEST] Starting 5-stage step test (MotorA=%s, MotorB=%s)...\n",
+             testA ? "ON" : "OFF", testB ? "ON" : "OFF");
   beginAutoTestStage(0);
 }
 
@@ -622,7 +866,7 @@ void updateAutoTest() {
     if (autoTestStageIdx + 1 < AUTOTEST_STAGE_COUNT) {
       beginAutoTestStage(autoTestStageIdx + 1);
     } else {
-      Serial.println("# [AUTOTEST] Completed all stages. Both motors stopped.");
+      dualPrintln("# [AUTOTEST] Completed all stages. Both motors stopped.");
       motorA.activeInTest = true;
       motorB.activeInTest = true;
       resetAllPidAndStop(MODE_STOP);
@@ -632,14 +876,14 @@ void updateAutoTest() {
 
 void calibrateMotorFromCounts(MotorChannel &m, long totalCounts, double turns) {
   if (labs(totalCounts) < 4) {
-    Serial.printf(
-        "# [CAL WARN Motor %s] Count change < 4 (%ld). Skipped (check Enc%s GPIO%d/GPIO%d if turned).\n",
+    dualPrintf(
+        "# [CAL WARN Motor %s] Count change < 4 (%ld). Skipped (check Enc%s GPIO%d/GPIO%d).\n",
         m.label, totalCounts, m.label, m.pinEncA, m.pinEncB);
     return;
   }
   m.countsPerRev = static_cast<double>(labs(totalCounts)) / turns;
   m.encoderDirectionSign = (totalCounts >= 0) ? 1 : -1;
-  Serial.printf(
+  dualPrintf(
       "# [CAL DONE Motor %s] Turns=%.2f | RawCounts=%ld -> CPR_%s = %.2f | DIR_%s = %+d\n"
       "#   Save in src/config.h: constexpr double ENCODER_%s_CPR_OVERRIDE = %.2f; "
       "constexpr int ENCODER_%s_DIRECTION_SIGN = %d;\n",
@@ -666,39 +910,41 @@ void handleCommandLine(String line) {
       printHelp();
     } else if (name == "status") {
       printStatus();
+    } else if (name == "selftest" || name == "test") {
+      startSelfTest();
     } else if (name == "stop") {
       motorA.activeInTest = true;
       motorB.activeInTest = true;
       resetAllPidAndStop(MODE_STOP);
-      Serial.println("# [OK] Both motors stopped (MODE_STOP).");
+      dualPrintln("# [OK] Both motors stopped (MODE_STOP).");
     } else if (name == "zero" || name == "cal" || name == "calstart") {
       resetAllPidAndStop(MODE_CALIBRATE);
       zeroEncoders(true, true);
-      Serial.println(
+      dualPrintln(
           "# [CAL] Both encoders zeroed & motors stopped. Turn wheel A and/or B "
           "forward N full turns, then send 'caldone=N' (or caldonea=N / caldoneb=N).");
     } else if (name == "dirflip") {
       motorA.encoderDirectionSign = -motorA.encoderDirectionSign;
       motorB.encoderDirectionSign = -motorB.encoderDirectionSign;
-      Serial.printf("# [OK] Flipped DIR_A=%+d, DIR_B=%+d\n",
-                    motorA.encoderDirectionSign, motorB.encoderDirectionSign);
+      dualPrintf("# [OK] Flipped DIR_A=%+d, DIR_B=%+d\n",
+                 motorA.encoderDirectionSign, motorB.encoderDirectionSign);
     } else if (name == "dirflipa") {
       motorA.encoderDirectionSign = -motorA.encoderDirectionSign;
-      Serial.printf("# [OK] Flipped DIR_A -> %+d\n", motorA.encoderDirectionSign);
+      dualPrintf("# [OK] Flipped DIR_A -> %+d\n", motorA.encoderDirectionSign);
     } else if (name == "dirflipb") {
       motorB.encoderDirectionSign = -motorB.encoderDirectionSign;
-      Serial.printf("# [OK] Flipped DIR_B -> %+d\n", motorB.encoderDirectionSign);
+      dualPrintf("# [OK] Flipped DIR_B -> %+d\n", motorB.encoderDirectionSign);
     } else if (name == "pid") {
       if (motorA.countsPerRev <= 0.0 || motorB.countsPerRev <= 0.0) {
-        Serial.println("# [ERR] Set CPR > 0 on both motors before enabling PID.");
+        dualPrintln("# [ERR] Set CPR > 0 on both motors before enabling PID.");
       } else {
         motorA.activeInTest = true;
         motorB.activeInTest = true;
         resetMotorPidState(motorA);
         resetMotorPidState(motorB);
         controlMode = MODE_PID;
-        Serial.printf("# [OK] MODE_PID enabled (spA=%.1f, spB=%.1f RPM)\n",
-                      motorA.setpointRpm, motorB.setpointRpm);
+        dualPrintf("# [OK] MODE_PID enabled (spA=%.1f, spB=%.1f RPM)\n",
+                   motorA.setpointRpm, motorB.setpointRpm);
       }
     } else if (name == "autotest") {
       startAutoTest(true, true);
@@ -707,8 +953,8 @@ void handleCommandLine(String line) {
     } else if (name == "autotestb") {
       startAutoTest(false, true);
     } else {
-      Serial.printf("# [WARN] Unknown command '%s'. Type 'help' for list.\n",
-                    line.c_str());
+      dualPrintf("# [WARN] Unknown command '%s'. Type 'help' for list.\n",
+                 line.c_str());
     }
     return;
   }
@@ -717,26 +963,28 @@ void handleCommandLine(String line) {
     valStr.toLowerCase();
     if (valStr == "stop") {
       resetAllPidAndStop(MODE_STOP);
-      Serial.println("# [OK] MODE_STOP");
+      dualPrintln("# [OK] MODE_STOP");
     } else if (valStr == "cal") {
       resetAllPidAndStop(MODE_CALIBRATE);
-      Serial.println("# [OK] MODE_CALIBRATE");
+      dualPrintln("# [OK] MODE_CALIBRATE");
+    } else if (valStr == "selftest" || valStr == "test") {
+      startSelfTest();
     } else if (valStr == "pwm" || valStr == "open") {
       resetMotorPidState(motorA);
       resetMotorPidState(motorB);
       controlMode = MODE_OPEN_LOOP;
       setMotorOutput(motorA, motorA.openLoopPwm);
       setMotorOutput(motorB, motorB.openLoopPwm);
-      Serial.printf("# [OK] MODE_OPEN_LOOP (pwmA=%.0f, pwmB=%.0f)\n",
-                    motorA.openLoopPwm, motorB.openLoopPwm);
+      dualPrintf("# [OK] MODE_OPEN_LOOP (pwmA=%.0f, pwmB=%.0f)\n",
+                 motorA.openLoopPwm, motorB.openLoopPwm);
     } else if (valStr == "pid") {
       motorA.activeInTest = true;
       motorB.activeInTest = true;
       resetMotorPidState(motorA);
       resetMotorPidState(motorB);
       controlMode = MODE_PID;
-      Serial.printf("# [OK] MODE_PID (spA=%.1f, spB=%.1f RPM)\n",
-                    motorA.setpointRpm, motorB.setpointRpm);
+      dualPrintf("# [OK] MODE_PID (spA=%.1f, spB=%.1f RPM)\n",
+                 motorA.setpointRpm, motorB.setpointRpm);
     }
     return;
   }
@@ -744,60 +992,59 @@ void handleCommandLine(String line) {
   char *end = nullptr;
   const double value = strtod(valStr.c_str(), &end);
   if (end == valStr.c_str() || *end != '\0' || !isfinite(value)) {
-    Serial.printf("# [ERR] Invalid numeric value in '%s'\n", line.c_str());
+    dualPrintf("# [ERR] Invalid numeric value in '%s'\n", line.c_str());
     return;
   }
 
-  // PID Gains (both or per-motor suffix a/b)
   if (name == "kp" && value >= 0.0) {
     motorA.kp = motorB.kp = value;
-    Serial.printf("# [OK] kp (A&B) = %.4f\n", value);
+    dualPrintf("# [OK] kp (A&B) = %.4f\n", value);
   } else if (name == "kpa" && value >= 0.0) {
     motorA.kp = value;
-    Serial.printf("# [OK] kpA = %.4f\n", value);
+    dualPrintf("# [OK] kpA = %.4f\n", value);
   } else if (name == "kpb" && value >= 0.0) {
     motorB.kp = value;
-    Serial.printf("# [OK] kpB = %.4f\n", value);
+    dualPrintf("# [OK] kpB = %.4f\n", value);
   } else if (name == "ki" && value >= 0.0) {
     motorA.ki = motorB.ki = value;
-    Serial.printf("# [OK] ki (A&B) = %.4f\n", value);
+    dualPrintf("# [OK] ki (A&B) = %.4f\n", value);
   } else if (name == "kia" && value >= 0.0) {
     motorA.ki = value;
-    Serial.printf("# [OK] kiA = %.4f\n", value);
+    dualPrintf("# [OK] kiA = %.4f\n", value);
   } else if (name == "kib" && value >= 0.0) {
     motorB.ki = value;
-    Serial.printf("# [OK] kiB = %.4f\n", value);
+    dualPrintf("# [OK] kiB = %.4f\n", value);
   } else if (name == "kd" && value >= 0.0) {
     motorA.kd = motorB.kd = value;
-    Serial.printf("# [OK] kd (A&B) = %.4f\n", value);
+    dualPrintf("# [OK] kd (A&B) = %.4f\n", value);
   } else if (name == "kda" && value >= 0.0) {
     motorA.kd = value;
-    Serial.printf("# [OK] kdA = %.4f\n", value);
+    dualPrintf("# [OK] kdA = %.4f\n", value);
   } else if (name == "kdb" && value >= 0.0) {
     motorB.kd = value;
-    Serial.printf("# [OK] kdB = %.4f\n", value);
+    dualPrintf("# [OK] kdB = %.4f\n", value);
   } else if (name == "ff" || name == "kff") {
     motorA.kff = motorB.kff = fmax(0.0, value);
-    Serial.printf("# [OK] kff (A&B) = %.4f\n", motorA.kff);
+    dualPrintf("# [OK] kff (A&B) = %.4f\n", motorA.kff);
   } else if (name == "ffa") {
     motorA.kff = fmax(0.0, value);
-    Serial.printf("# [OK] kffA = %.4f\n", motorA.kff);
+    dualPrintf("# [OK] kffA = %.4f\n", motorA.kff);
   } else if (name == "ffb") {
     motorB.kff = fmax(0.0, value);
-    Serial.printf("# [OK] kffB = %.4f\n", motorB.kff);
+    dualPrintf("# [OK] kffB = %.4f\n", motorB.kff);
   } else if (name == "dz") {
     motorA.deadzonePwm = motorB.deadzonePwm =
         constrain(static_cast<int>(lround(value)), 0, 120);
-    Serial.printf("# [OK] deadzonePwm (A&B) = %d\n", motorA.deadzonePwm);
+    dualPrintf("# [OK] deadzonePwm (A&B) = %d\n", motorA.deadzonePwm);
   } else if (name == "dza") {
     motorA.deadzonePwm = constrain(static_cast<int>(lround(value)), 0, 120);
-    Serial.printf("# [OK] deadzonePwmA = %d\n", motorA.deadzonePwm);
+    dualPrintf("# [OK] deadzonePwmA = %d\n", motorA.deadzonePwm);
   } else if (name == "dzb") {
     motorB.deadzonePwm = constrain(static_cast<int>(lround(value)), 0, 120);
-    Serial.printf("# [OK] deadzonePwmB = %d\n", motorB.deadzonePwm);
+    dualPrintf("# [OK] deadzonePwmB = %d\n", motorB.deadzonePwm);
   } else if (name == "alpha") {
     lpfAlpha = constrain(value, 0.05, 1.0);
-    Serial.printf("# [OK] lpfAlpha = %.2f\n", lpfAlpha);
+    dualPrintf("# [OK] lpfAlpha = %.2f\n", lpfAlpha);
   } else if (name == "sp") {
     motorA.setpointRpm = motorB.setpointRpm = value;
     motorA.activeInTest = motorB.activeInTest = true;
@@ -806,7 +1053,7 @@ void handleCommandLine(String line) {
       resetMotorPidState(motorB);
       controlMode = MODE_PID;
     }
-    Serial.printf("# [OK] setpointRpm (A&B) = %.2f RPM (MODE=PID)\n", value);
+    dualPrintf("# [OK] setpointRpm (A&B) = %.2f RPM (MODE=PID)\n", value);
   } else if (name == "spa") {
     motorA.setpointRpm = value;
     motorA.activeInTest = true;
@@ -814,8 +1061,8 @@ void handleCommandLine(String line) {
       resetMotorPidState(motorA);
       controlMode = MODE_PID;
     }
-    Serial.printf("# [OK] setpointRpmA = %.2f RPM (spB=%.2f)\n",
-                  motorA.setpointRpm, motorB.setpointRpm);
+    dualPrintf("# [OK] setpointRpmA = %.2f RPM (spB=%.2f)\n",
+               motorA.setpointRpm, motorB.setpointRpm);
   } else if (name == "spb") {
     motorB.setpointRpm = value;
     motorB.activeInTest = true;
@@ -823,8 +1070,8 @@ void handleCommandLine(String line) {
       resetMotorPidState(motorB);
       controlMode = MODE_PID;
     }
-    Serial.printf("# [OK] setpointRpmB = %.2f RPM (spA=%.2f)\n",
-                  motorB.setpointRpm, motorA.setpointRpm);
+    dualPrintf("# [OK] setpointRpmB = %.2f RPM (spA=%.2f)\n",
+               motorB.setpointRpm, motorA.setpointRpm);
   } else if (name == "pwm") {
     const double p = constrain(value, static_cast<double>(PID_PWM_MIN),
                                static_cast<double>(PID_PWM_MAX));
@@ -834,7 +1081,7 @@ void handleCommandLine(String line) {
     controlMode = MODE_OPEN_LOOP;
     setMotorOutput(motorA, p);
     setMotorOutput(motorB, p);
-    Serial.printf("# [OK] MODE_OPEN_LOOP pwm (A&B) = %.0f\n", p);
+    dualPrintf("# [OK] MODE_OPEN_LOOP pwm (A&B) = %.0f\n", p);
   } else if (name == "pwma") {
     motorA.openLoopPwm = constrain(value, static_cast<double>(PID_PWM_MIN),
                                    static_cast<double>(PID_PWM_MAX));
@@ -844,8 +1091,8 @@ void handleCommandLine(String line) {
       controlMode = MODE_OPEN_LOOP;
     }
     setMotorOutput(motorA, motorA.openLoopPwm);
-    Serial.printf("# [OK] MODE_OPEN_LOOP pwmA = %.0f (pwmB = %.0f)\n",
-                  motorA.openLoopPwm, motorB.openLoopPwm);
+    dualPrintf("# [OK] MODE_OPEN_LOOP pwmA = %.0f (pwmB = %.0f)\n",
+               motorA.openLoopPwm, motorB.openLoopPwm);
   } else if (name == "pwmb") {
     motorB.openLoopPwm = constrain(value, static_cast<double>(PID_PWM_MIN),
                                    static_cast<double>(PID_PWM_MAX));
@@ -855,43 +1102,43 @@ void handleCommandLine(String line) {
       controlMode = MODE_OPEN_LOOP;
     }
     setMotorOutput(motorB, motorB.openLoopPwm);
-    Serial.printf("# [OK] MODE_OPEN_LOOP pwmB = %.0f (pwmA = %.0f)\n",
-                  motorB.openLoopPwm, motorA.openLoopPwm);
+    dualPrintf("# [OK] MODE_OPEN_LOOP pwmB = %.0f (pwmA = %.0f)\n",
+               motorB.openLoopPwm, motorA.openLoopPwm);
   } else if (name == "cpr" && value > 0.0) {
     motorA.countsPerRev = motorB.countsPerRev = value;
-    Serial.printf("# [OK] CPR (A&B) = %.2f\n", value);
+    dualPrintf("# [OK] CPR (A&B) = %.2f\n", value);
   } else if (name == "cpra" && value > 0.0) {
     motorA.countsPerRev = value;
-    Serial.printf("# [OK] CPR_A = %.2f\n", value);
+    dualPrintf("# [OK] CPR_A = %.2f\n", value);
   } else if (name == "cprb" && value > 0.0) {
     motorB.countsPerRev = value;
-    Serial.printf("# [OK] CPR_B = %.2f\n", value);
+    dualPrintf("# [OK] CPR_B = %.2f\n", value);
   } else if (name == "ppr" && value > 0.0) {
     encoderPpr = value;
     if (encoderGearRatio > 0.0) {
       motorA.countsPerRev = motorB.countsPerRev =
           encoderPpr * ENCODER_DECODE_FACTOR * encoderGearRatio;
     }
-    Serial.printf("# [OK] encoderPpr = %.2f (CPR A&B = %.2f)\n", encoderPpr,
-                  motorA.countsPerRev);
+    dualPrintf("# [OK] encoderPpr = %.2f (CPR A&B = %.2f)\n", encoderPpr,
+               motorA.countsPerRev);
   } else if (name == "gear" && value > 0.0) {
     encoderGearRatio = value;
     if (encoderPpr > 0.0) {
       motorA.countsPerRev = motorB.countsPerRev =
           encoderPpr * ENCODER_DECODE_FACTOR * encoderGearRatio;
     }
-    Serial.printf("# [OK] encoderGearRatio = %.2f (CPR A&B = %.2f)\n",
-                  encoderGearRatio, motorA.countsPerRev);
+    dualPrintf("# [OK] encoderGearRatio = %.2f (CPR A&B = %.2f)\n",
+               encoderGearRatio, motorA.countsPerRev);
   } else if (name == "dir") {
     motorA.encoderDirectionSign = motorB.encoderDirectionSign =
         (value >= 0.0) ? 1 : -1;
-    Serial.printf("# [OK] DIR (A&B) = %+d\n", motorA.encoderDirectionSign);
+    dualPrintf("# [OK] DIR (A&B) = %+d\n", motorA.encoderDirectionSign);
   } else if (name == "dira") {
     motorA.encoderDirectionSign = (value >= 0.0) ? 1 : -1;
-    Serial.printf("# [OK] DIR_A = %+d\n", motorA.encoderDirectionSign);
+    dualPrintf("# [OK] DIR_A = %+d\n", motorA.encoderDirectionSign);
   } else if (name == "dirb") {
     motorB.encoderDirectionSign = (value >= 0.0) ? 1 : -1;
-    Serial.printf("# [OK] DIR_B = %+d\n", motorB.encoderDirectionSign);
+    dualPrintf("# [OK] DIR_B = %+d\n", motorB.encoderDirectionSign);
   } else if (name == "caldone" && value > 0.0) {
     calibrateMotorFromCounts(motorA, readEncoderCountA(), value);
     calibrateMotorFromCounts(motorB, readEncoderCountB(), value);
@@ -903,26 +1150,37 @@ void handleCommandLine(String line) {
     startAutoTest(true, true, value);
   } else if (name == "plot") {
     teleplotEnabled = (value != 0.0);
-    Serial.printf("# [OK] Teleplot streaming = %s\n",
-                  teleplotEnabled ? "ON" : "OFF");
+    dualPrintf("# [OK] Teleplot streaming = %s\n",
+               teleplotEnabled ? "ON" : "OFF");
+  } else if (name == "hb") {
+    heartbeatEnabled = (value != 0.0);
+    dualPrintf("# [OK] 500ms Heartbeat log = %s\n",
+               heartbeatEnabled ? "ON" : "OFF");
   } else {
-    Serial.printf("# [WARN] Unhandled parameter '%s'\n", line.c_str());
+    dualPrintf("# [WARN] Unhandled parameter '%s'\n", line.c_str());
+  }
+}
+
+void pollStreamInput(Stream &s, char *buf, size_t bufCap, size_t &bufLen) {
+  while (s.available() > 0) {
+    const char c = static_cast<char>(s.read());
+    if (c == '\n' || c == '\r') {
+      if (bufLen > 0) {
+        buf[bufLen] = '\0';
+        handleCommandLine(String(buf));
+        bufLen = 0;
+      }
+    } else if (bufLen + 1 < bufCap) {
+      buf[bufLen++] = c;
+    }
   }
 }
 
 void pollSerialInput() {
-  while (Serial.available() > 0) {
-    const char c = static_cast<char>(Serial.read());
-    if (c == '\n' || c == '\r') {
-      if (serialBufLen > 0) {
-        serialBuf[serialBufLen] = '\0';
-        handleCommandLine(String(serialBuf));
-        serialBufLen = 0;
-      }
-    } else if (serialBufLen + 1 < sizeof(serialBuf)) {
-      serialBuf[serialBufLen++] = c;
-    }
-  }
+  pollStreamInput(Serial, serialBufUsb, sizeof(serialBufUsb), serialBufUsbLen);
+#if DUAL_USB_UART_SERIAL
+  pollStreamInput(Serial0, serialBufUart, sizeof(serialBufUart), serialBufUartLen);
+#endif
 }
 
 void checkOpenLoopPolarity(MotorChannel &m) {
@@ -930,7 +1188,7 @@ void checkOpenLoopPolarity(MotorChannel &m) {
                      (m.openLoopPwm <= -80.0 && m.rpmFilt > 15.0))) {
     m.oppositePolarityTicks++;
     if (m.oppositePolarityTicks == 15) {
-      Serial.printf(
+      dualPrintf(
           "# [WARN Motor %s] Open-loop RPM is opposite to PWM! Send 'dirflip%c' "
           "before enabling PID.\n",
           m.label, (m.label[0] == 'A') ? 'a' : 'b');
@@ -942,6 +1200,11 @@ void checkOpenLoopPolarity(MotorChannel &m) {
 
 void setup() {
   Serial.begin(115200);
+#if DUAL_USB_UART_SERIAL
+  // Non-blocking timeout on native USB CDC so loop() never stalls if unplugged
+  Serial.setTxTimeoutMs(0);
+  Serial0.begin(115200);
+#endif
 
   pinMode(ENCODER_A_CHA_PIN, INPUT_PULLUP);
   pinMode(ENCODER_A_CHB_PIN, INPUT_PULLUP);
@@ -952,32 +1215,46 @@ void setup() {
   initMotorPwm(motorB);
 
   attachInterrupt(digitalPinToInterrupt(ENCODER_A_CHA_PIN), onEncoderAChange, CHANGE);
+  attachInterrupt(digitalPinToInterrupt(ENCODER_A_CHB_PIN), onEncoderAChBEdge, CHANGE);
   attachInterrupt(digitalPinToInterrupt(ENCODER_B_CHA_PIN), onEncoderBChange, CHANGE);
+  attachInterrupt(digitalPinToInterrupt(ENCODER_B_CHB_PIN), onEncoderBChBEdge, CHANGE);
+
+  // Wait 2.0 seconds after reset with periodic boot pings on BOTH USB-C ports
+  for (int i = 1; i <= 4; ++i) {
+    delay(500);
+    dualPrintf("# [BOOT %d/4] ESP32-S3 (N16R8) Dual-USB Serial Ready @ 115200 baud...\n", i);
+  }
+
+  dualPrintln("# ===================================================================");
+  dualPrintln("# ESP32-S3 + L298N + 2x JGB37-545 (12V 200RPM) Bring-Up & PID Firmware");
+  dualPrintf("# PIN MAP: CH1(OUT1/2)=[IN1:GPIO%d, IN2:GPIO%d] | CH2(OUT3/4)=[IN3:GPIO%d, IN4:GPIO%d]\n",
+             motorA.pinIn1, motorA.pinIn2, motorB.pinIn1, motorB.pinIn2);
+  dualPrintf("# ENCODERS: EncA=[GPIO%d, GPIO%d] | EncB=[GPIO%d, GPIO%d]\n",
+             motorA.pinEncA, motorA.pinEncB, motorB.pinEncA, motorB.pinEncB);
+  dualPrintln("# IMPORTANT: Ensure BOTH black jumpers on L298N ENA & ENB are installed!");
+  dualPrintln("# ===================================================================");
+
+  printHelp();
 
   const uint32_t now = micros();
   lastRpmTimeUs = now;
   lastTelemetryTimeUs = now;
+  lastHeartbeatMs = millis();
   motorA.lastEncoderCount = readEncoderCountA();
   motorB.lastEncoderCount = readEncoderCountB();
 
-  if (motorA.countsPerRev <= 0.0 || motorB.countsPerRev <= 0.0) {
-    controlMode = MODE_CALIBRATE;
-    setMotorOutput(motorA, 0.0);
-    setMotorOutput(motorB, 0.0);
-  } else if (PID_CONTROL_ENABLED) {
+  if (AUTO_SELF_TEST_ON_BOOT) {
+    startSelfTest();
+  } else if (PID_CONTROL_ENABLED && motorA.countsPerRev > 0.0 &&
+             motorB.countsPerRev > 0.0) {
     controlMode = MODE_PID;
     setMotorOutput(motorA, 0.0);
     setMotorOutput(motorB, 0.0);
   } else {
-    // Boot safely stopped in CALIBRATE mode so user can test Motor A / B on command
     controlMode = MODE_CALIBRATE;
     setMotorOutput(motorA, 0.0);
     setMotorOutput(motorB, 0.0);
   }
-
-  delay(200);
-  printHelp();
-  printStatus();
 }
 
 void loop() {
@@ -995,7 +1272,9 @@ void loop() {
     lastRpmTimeUs = now;
     lastPidDt = dt;
 
-    if (controlMode == MODE_PID || controlMode == MODE_AUTOTEST) {
+    if (controlMode == MODE_SELF_TEST) {
+      updateSelfTest();
+    } else if (controlMode == MODE_PID || controlMode == MODE_AUTOTEST) {
       updateAutoTest();
       if (controlMode == MODE_PID || controlMode == MODE_AUTOTEST) {
         runMotorPid(motorA, dt);
@@ -1012,6 +1291,12 @@ void loop() {
     }
   }
 
+  const uint32_t nowMs = millis();
+  if (heartbeatEnabled && (nowMs - lastHeartbeatMs) >= HEARTBEAT_INTERVAL_MS) {
+    lastHeartbeatMs = nowMs;
+    printHeartbeat();
+  }
+
   if (teleplotEnabled &&
       static_cast<uint32_t>(now - lastTelemetryTimeUs) >= TELEMETRY_INTERVAL_US) {
     lastTelemetryTimeUs = now;
@@ -1020,7 +1305,7 @@ void loop() {
     const double spA = (pidActive && motorA.activeInTest) ? motorA.setpointRpm : 0.0;
     const double spB = (pidActive && motorB.activeInTest) ? motorB.setpointRpm : 0.0;
 
-    Serial.printf(
+    dualPrintf(
         ">sp_a:%.2f\n>rpm_a:%.2f\n>rpm_filt_a:%.2f\n>pwm_a:%.0f\n>enc_a:%ld\n"
         ">sp_b:%.2f\n>rpm_b:%.2f\n>rpm_filt_b:%.2f\n>pwm_b:%.0f\n>enc_b:%ld\n"
         ">mode:%d\n",
