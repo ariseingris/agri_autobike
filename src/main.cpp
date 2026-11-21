@@ -615,12 +615,12 @@ bool runMotorPid(MotorChannel &m, double dt) {
     m.oppositePolarityTicks = 0;
   }
 
-  // Stage 1: Before encoder feedback arrives (or during 1.0s warmup at 70% power),
-  // hold at 70% default power (PWM = 179/255 = 70.2%) and auto-lock the motor's
-  // unloaded free-running RPM at 70% power so that any hand resistance (luc can)
-  // immediately causes a visible RPM drop and PID PWM boost (70% -> 100%)!
-  if (!m.hasEncoderFeedback ||
-      (AUTO_LOCK_70PCT_BASELINE_RPM && !m.baselineLocked && !m.userManualSetpoint)) {
+  // Before encoder feedback arrives, hold at 70% default power (PWM = 179/255 = 70.2%).
+  // Once encoder feedback is active:
+  // - If running freely near/above target RPM, auto-adjust KFF so 70% (179) matches free speed.
+  // - Whenever RPM is below setpoint (due to load resistance / luc can), immediately
+  //   apply P + I boost above 70% (179 -> 255 = 100%)!
+  if (!m.hasEncoderFeedback) {
     const double basePwm = static_cast<double>(MOTOR_RUN_PWM);
     m.lastFF = basePwm;
     m.lastP = 0.0;
@@ -630,20 +630,21 @@ bool runMotorPid(MotorChannel &m, double dt) {
     m.prevError = 0.0;
     m.prevRpmFilt = m.rpmFilt;
     setMotorOutput(m, basePwm);
-
-    if (m.hasEncoderFeedback && fabs(m.rpmFilt) > 15.0) {
-      m.baselineWarmupTicks++;
-      if (m.baselineWarmupTicks >= 20) {
-        m.setpointRpm = constrain(fabs(m.rpmFilt), 30.0, 220.0);
-        m.kff = basePwm / m.setpointRpm;
-        m.baselineLocked = true;
-        dualPrintf(
-            "# [AUTO-LOCK Side %s] Unloaded speed at 70%% power (PWM=%d) locked at "
-            "SP_%s = %.1f RPM! Apply hand resistance (luc can) now!\n",
-            m.label, MOTOR_RUN_PWM, m.label, m.setpointRpm);
-      }
-    }
     return true;
+  }
+
+  if (AUTO_LOCK_70PCT_BASELINE_RPM && !m.baselineLocked &&
+      !m.userManualSetpoint && fabs(m.rpmFilt) > 25.0) {
+    m.baselineWarmupTicks++;
+    if (m.baselineWarmupTicks >= 20) {
+      m.setpointRpm = constrain(fabs(m.rpmFilt), 30.0, 220.0);
+      m.kff = static_cast<double>(MOTOR_RUN_PWM) / m.setpointRpm;
+      m.baselineLocked = true;
+      dualPrintf(
+          "# [AUTO-LOCK Side %s] Unloaded speed at 70%% power (PWM=%d) locked at "
+          "SP_%s = %.1f RPM!\n",
+          m.label, MOTOR_RUN_PWM, m.label, m.setpointRpm);
+    }
   }
 
   const double ffTerm = m.kff * m.setpointRpm;
