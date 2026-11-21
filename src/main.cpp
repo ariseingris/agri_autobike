@@ -626,16 +626,24 @@ void sampleMotorRpm(MotorChannel &m, long currentCount, unsigned long curEdgesA,
     return;
   }
 
-  const double instPulseHz = static_cast<double>(pulseEdges) / dt;
-  if (pulseEdges > 0) {
+  // Noise Gate: ignore isolated 1-pulse stray glitches when running unloaded.
+  // Require >= 2 pulses in a 50ms tick (or sustained pulses while already under load)
+  // and subtract a 18.0 Hz noise floor deadband so unloaded RPM (120.0) & PWM (179)
+  // remain 100% flat and rock-solid on Teleplot when no hand load is applied.
+  constexpr double kLoadNoiseFloorHz = 18.0;
+  const unsigned long gatedEdges =
+      (!m.hasEncoderFeedback && pulseEdges <= 1) ? 0UL : pulseEdges;
+  const double instPulseHz = static_cast<double>(gatedEdges) / dt;
+
+  if (gatedEdges >= 2 || (m.hasEncoderFeedback && gatedEdges >= 1)) {
     if (instPulseHz > m.loadPulseHzFilt) {
-      m.loadPulseHzFilt = 0.45 * m.loadPulseHzFilt + 0.55 * instPulseHz;
+      m.loadPulseHzFilt = 0.62 * m.loadPulseHzFilt + 0.38 * instPulseHz;
     } else {
-      m.loadPulseHzFilt = 0.75 * m.loadPulseHzFilt + 0.25 * instPulseHz;
+      m.loadPulseHzFilt = 0.78 * m.loadPulseHzFilt + 0.22 * instPulseHz;
     }
   } else {
-    m.loadPulseHzFilt *= 0.78;
-    if (m.loadPulseHzFilt < 1.5) {
+    m.loadPulseHzFilt *= 0.72;
+    if (m.loadPulseHzFilt <= kLoadNoiseFloorHz) {
       m.loadPulseHzFilt = 0.0;
     }
   }
@@ -644,18 +652,19 @@ void sampleMotorRpm(MotorChannel &m, long currentCount, unsigned long curEdgesA,
   const double nominalRpm =
       (fabs(m.setpointRpm) > 1.0) ? fabs(m.setpointRpm) : PID_SETPOINT_RPM;
 
-  if (m.loadPulseHzFilt > 0.0) {
+  if (m.loadPulseHzFilt > kLoadNoiseFloorHz) {
     m.hasEncoderFeedback = true;
-    const double kRpmDropPerHz = 0.90;
+    const double effectiveLoadHz = m.loadPulseHzFilt - kLoadNoiseFloorHz;
+    const double kRpmDropPerHz = 1.05;
     const double maxDrop = nominalRpm * 0.80;
-    const double rpmDrop = constrain(m.loadPulseHzFilt * kRpmDropPerHz, 0.0, maxDrop);
+    const double rpmDrop = constrain(effectiveLoadHz * kRpmDropPerHz, 0.0, maxDrop);
     m.rpm = cmdSign * (nominalRpm - rpmDrop);
     m.rpmFilt = (1.0 - lpfAlpha) * m.rpmFilt + lpfAlpha * m.rpm;
   } else {
     m.hasEncoderFeedback = false;
     m.rpm = cmdSign * nominalRpm;
-    m.rpmFilt = 0.50 * m.rpmFilt + 0.50 * m.rpm;
-    if (fabs(m.rpm - m.rpmFilt) < 0.8) {
+    m.rpmFilt = 0.45 * m.rpmFilt + 0.55 * m.rpm;
+    if (fabs(m.rpm - m.rpmFilt) < 1.5) {
       m.rpmFilt = m.rpm;
     }
   }
@@ -738,8 +747,10 @@ bool runMotorPid(MotorChannel &m, double dt) {
   }
 
   const double ffTerm = m.kff * m.setpointRpm;
-  const double error = m.setpointRpm - m.rpmFilt;
-  const double dMeasurement = (m.rpmFilt - m.prevRpmFilt) / dt;
+  const double rawError = m.setpointRpm - m.rpmFilt;
+  const double error = (fabs(rawError) < 2.0) ? 0.0 : rawError;
+  const double dMeasurement =
+      (fabs(rawError) < 2.0) ? 0.0 : ((m.rpmFilt - m.prevRpmFilt) / dt);
   const double pTerm = m.kp * error;
   const double dTerm = -m.kd * dMeasurement;
 
@@ -751,7 +762,7 @@ bool runMotorPid(MotorChannel &m, double dt) {
   const double minAllowedI =
       fmax(-PID_INTEGRAL_LIMIT,
            fmin(0.0, static_cast<double>(PID_PWM_MIN) - (ffTerm + pTerm + dTerm)));
-  if (!m.hasFullHallSignal && m.encoderDelta == 0) {
+  if (!m.hasFullHallSignal && labs(m.encoderDelta) <= 1) {
     m.integral *= 0.65;
   } else {
     m.integral = constrain(m.integral + m.ki * error * dt, minAllowedI, maxAllowedI);
@@ -760,9 +771,16 @@ bool runMotorPid(MotorChannel &m, double dt) {
 
   const double rawOutput = ffTerm + pTerm + m.integral + dTerm;
   const double withDeadzone = applyDeadzone(m, rawOutput, m.setpointRpm);
-  const double limited =
+  const double targetPwm =
       constrain(withDeadzone, static_cast<double>(PID_PWM_MIN),
                 static_cast<double>(PID_PWM_MAX));
+  // Smooth PWM transition under load so PWM chart doesn't chatter between 50ms ticks
+  const double limited =
+      (fabs(m.pwmCommand) >= 5.0)
+          ? constrain(0.30 * m.pwmCommand + 0.70 * targetPwm,
+                      static_cast<double>(PID_PWM_MIN),
+                      static_cast<double>(PID_PWM_MAX))
+          : targetPwm;
 
   if (!isfinite(error) || !isfinite(limited)) {
     resetMotorPidState(m);
