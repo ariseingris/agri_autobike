@@ -66,14 +66,15 @@ constexpr int ENCODER_A_DIRECTION_SIGN = 1;
 constexpr int ENCODER_B_DIRECTION_SIGN = 1;
 
 // ============================================================================
-// 4. DEFAULT 70% POWER & PID CONFIGURATION (2x JGB37-545 12V 200 RPM)
+// 4. DEFAULT 70% POWER & PID LOAD-RESPONSE CONFIGURATION
 // ============================================================================
-// Default normal operating power set to 70% (PWM = 179 / 255 = 70.2%).
-// - Before encoder pulses arrive, both motors run steadily at 70% (PWM = 179)
-//   instead of boosting to 96.5% (246), so you can test hand resistance at 70%.
-// - When encoder pulses are active, baseline at SP=120 RPM is 70% (FF=179),
-//   and PID boosts PWM from 70% (179) up to 100% (255) under load resistance.
+// Default normal operating power = 70% (PWM = 179 / 255 = 70.2%).
+// - Auto-locks unloaded baseline RPM at 70% power once encoder pulses arrive,
+//   so unloaded motor runs smoothly at 70% (PWM=179).
+// - When hand resistance (luc can) slows the wheel down, RPM drops and PID
+//   immediately boosts PWM from 70% (179) up to 100% (255) to fight the load.
 constexpr bool AUTO_SELF_TEST_ON_BOOT = false;
+constexpr bool AUTO_LOCK_70PCT_BASELINE_RPM = true;
 constexpr double MOTOR_DEFAULT_POWER_PCT = 70.0;
 constexpr int MOTOR_RUN_PWM = 179;             // 70.2% of 255 (default 70% power)
 constexpr int SELF_TEST_PWM = 179;             // 70.2% of 255
@@ -82,13 +83,12 @@ constexpr int MOTOR_RUN_DIRECTION = 1;
 constexpr bool PID_CONTROL_ENABLED = true;
 constexpr double PID_SETPOINT_RPM = 120.0;
 
-constexpr double PID_KP = 1.10;
-constexpr double PID_KI = 2.20;
-constexpr double PID_KD = 0.03;
-// KFF = 179 / 120.0 so that at SP = 120 RPM the nominal base power is 70% (PWM 179)
+constexpr double PID_KP = 1.25;                // Fast proportional boost when RPM drops
+constexpr double PID_KI = 2.50;                // Integral boost under sustained load
+constexpr double PID_KD = 0.03;                // Damping on measurement
 constexpr double PID_KFF = static_cast<double>(MOTOR_RUN_PWM) / PID_SETPOINT_RPM;
 constexpr int MOTOR_DEADZONE_PWM = 35;
-constexpr double RPM_LPF_ALPHA = 0.35;
+constexpr double RPM_LPF_ALPHA = 0.55;         // Responsive RPM filter (100ms response)
 
 constexpr double PID_INTEGRAL_LIMIT = 200.0;
 constexpr int PID_PWM_MIN = -255;

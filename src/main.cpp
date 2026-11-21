@@ -27,7 +27,7 @@ void dualPrintln(const char *msg) {
 }
 
 void dualPrintf(const char *fmt, ...) {
-  char buf[384];
+  char buf[420];
   va_list args;
   va_start(args, fmt);
   vsnprintf(buf, sizeof(buf), fmt, args);
@@ -118,8 +118,13 @@ struct MotorChannel {
   double lastD;
   long encoderDelta;
   long lastEncoderCount;
+  unsigned long lastEdgesChA;
+  unsigned long lastEdgesChB;
   bool rpmValid;
   bool hasEncoderFeedback;
+  bool baselineLocked;
+  bool userManualSetpoint;
+  int baselineWarmupTicks;
   int oppositePolarityTicks;
 
   // Step-test metrics per motor
@@ -138,12 +143,14 @@ volatile long encoderCountA = 0;
 volatile unsigned long edgesA_ChA = 0;
 volatile unsigned long edgesA_ChB = 0;
 volatile int64_t lastEdgeTimeUsA = 0;
+volatile int64_t lastEdgeTimeUsA_B = 0;
 portMUX_TYPE encoderMuxA = portMUX_INITIALIZER_UNLOCKED;
 
 volatile long encoderCountB = 0;
 volatile unsigned long edgesB_ChA = 0;
 volatile unsigned long edgesB_ChB = 0;
 volatile int64_t lastEdgeTimeUsB = 0;
+volatile int64_t lastEdgeTimeUsB_B = 0;
 portMUX_TYPE encoderMuxB = portMUX_INITIALIZER_UNLOCKED;
 
 // --- Background GPIO scanner for misplaced encoder wires on ESP32-S3 ---
@@ -188,8 +195,13 @@ MotorChannel motorA = {
     0.0,
     0,
     0,
+    0,
+    0,
     false,
     false,
+    false,
+    false,
+    0,
     0,
     0.0,
     0.0,
@@ -233,8 +245,13 @@ MotorChannel motorB = {
     0.0,
     0,
     0,
+    0,
+    0,
     false,
     false,
+    false,
+    false,
+    0,
     0,
     0.0,
     0.0,
@@ -286,7 +303,7 @@ const char *modeToString(ControlMode m) {
     case MODE_OPEN_LOOP:
       return "OPEN_LOOP_70PCT";
     case MODE_PID:
-      return "PID_70PCT_BASE";
+      return "PID_70PCT_LOAD_TEST";
     case MODE_AUTOTEST:
       return "AUTOTEST";
     case MODE_SELF_TEST:
@@ -319,8 +336,12 @@ void zeroEncoders(bool zeroA = true, bool zeroB = true) {
     edgesA_ChB = 0;
     portEXIT_CRITICAL(&encoderMuxA);
     motorA.lastEncoderCount = 0;
+    motorA.lastEdgesChA = 0;
+    motorA.lastEdgesChB = 0;
     motorA.encoderDelta = 0;
     motorA.hasEncoderFeedback = false;
+    motorA.baselineLocked = false;
+    motorA.baselineWarmupTicks = 0;
   }
   if (zeroB) {
     portENTER_CRITICAL(&encoderMuxB);
@@ -329,8 +350,12 @@ void zeroEncoders(bool zeroA = true, bool zeroB = true) {
     edgesB_ChB = 0;
     portEXIT_CRITICAL(&encoderMuxB);
     motorB.lastEncoderCount = 0;
+    motorB.lastEdgesChA = 0;
+    motorB.lastEdgesChB = 0;
     motorB.encoderDelta = 0;
     motorB.hasEncoderFeedback = false;
+    motorB.baselineLocked = false;
+    motorB.baselineWarmupTicks = 0;
   }
   for (int i = 0; i < kScanPinCount; ++i) {
     scanToggleCount[i] = 0;
@@ -354,6 +379,13 @@ void IRAM_ATTR onEncoderAChange() {
 }
 
 void IRAM_ATTR onEncoderAChBEdge() {
+  const int64_t nowUs = esp_timer_get_time();
+  if (ENCODER_GLITCH_FILTER_US > 0 &&
+      (nowUs - lastEdgeTimeUsA_B) < static_cast<int64_t>(ENCODER_GLITCH_FILTER_US)) {
+    return;
+  }
+  lastEdgeTimeUsA_B = nowUs;
+
   portENTER_CRITICAL_ISR(&encoderMuxA);
   edgesA_ChB++;
   portEXIT_CRITICAL_ISR(&encoderMuxA);
@@ -376,6 +408,13 @@ void IRAM_ATTR onEncoderBChange() {
 }
 
 void IRAM_ATTR onEncoderBChBEdge() {
+  const int64_t nowUs = esp_timer_get_time();
+  if (ENCODER_GLITCH_FILTER_US > 0 &&
+      (nowUs - lastEdgeTimeUsB_B) < static_cast<int64_t>(ENCODER_GLITCH_FILTER_US)) {
+    return;
+  }
+  lastEdgeTimeUsB_B = nowUs;
+
   portENTER_CRITICAL_ISR(&encoderMuxB);
   edgesB_ChB++;
   portEXIT_CRITICAL_ISR(&encoderMuxB);
@@ -493,15 +532,32 @@ double applyDeadzone(const MotorChannel &m, double rawPwm, double targetRpm) {
   return rawPwm;
 }
 
-void sampleMotorRpm(MotorChannel &m, long currentCount, double dt) {
-  m.encoderDelta = currentCount - m.lastEncoderCount;
+// Samples encoder counts on both Phase A and Phase B; automatically falls back
+// to single-channel pulse counting if one phase wire is disconnected.
+void sampleMotorRpm(MotorChannel &m, long currentCount, unsigned long curEdgesA,
+                    unsigned long curEdgesB, double dt) {
+  const long signedDelta = currentCount - m.lastEncoderCount;
+  const unsigned long dEdgA = curEdgesA - m.lastEdgesChA;
+  const unsigned long dEdgB = curEdgesB - m.lastEdgesChB;
   m.lastEncoderCount = currentCount;
-  if (labs(m.encoderDelta) >= 2 || labs(currentCount) >= 12) {
+  m.lastEdgesChA = curEdgesA;
+  m.lastEdgesChB = curEdgesB;
+
+  // Fallback: if Phase A is disconnected (dEdgA == 0) but Phase B is pulsing
+  // (dEdgB > 0), use Phase B edges so RPM still updates under load!
+  long effectiveDelta = signedDelta;
+  if (dEdgA == 0 && dEdgB > 0) {
+    const int cmdSign = (m.pwmCommand >= 0.0) ? 1 : -1;
+    effectiveDelta = static_cast<long>(dEdgB) * cmdSign * m.encoderDirectionSign;
+  }
+  m.encoderDelta = effectiveDelta;
+
+  if (labs(effectiveDelta) >= 2 || (curEdgesA + curEdgesB) >= 12) {
     m.hasEncoderFeedback = true;
   }
 
   if (isfinite(dt) && dt > 0.0 && m.countsPerRev > 0.0) {
-    m.rpm = (static_cast<double>(m.encoderDelta) * m.encoderDirectionSign * 60.0) /
+    m.rpm = (static_cast<double>(effectiveDelta) * m.encoderDirectionSign * 60.0) /
             (m.countsPerRev * dt);
     if (isfinite(m.rpm)) {
       m.rpmFilt = (1.0 - lpfAlpha) * m.rpmFilt + lpfAlpha * m.rpm;
@@ -540,42 +596,71 @@ bool runMotorPid(MotorChannel &m, double dt) {
     }
   }
 
-  const double ffTerm = m.kff * m.setpointRpm;
+  // Auto-correct encoder direction sign if measured RPM is opposite to PWM
+  if (m.hasEncoderFeedback &&
+      ((m.pwmCommand >= 90.0 && m.rpmFilt < -15.0) ||
+       (m.pwmCommand <= -90.0 && m.rpmFilt > 15.0))) {
+    m.oppositePolarityTicks++;
+    if (m.oppositePolarityTicks >= 4) {
+      m.encoderDirectionSign = -m.encoderDirectionSign;
+      m.rpm = -m.rpm;
+      m.rpmFilt = -m.rpmFilt;
+      m.prevRpmFilt = m.rpmFilt;
+      m.oppositePolarityTicks = 0;
+      dualPrintf(
+          "# [AUTO-FIX Side %s] Inverted encoder polarity -> Auto-flipped DIR_%s to %+d!\n",
+          m.label, m.label, m.encoderDirectionSign);
+    }
+  } else {
+    m.oppositePolarityTicks = 0;
+  }
 
-  // Before encoder pulses are detected, hold at the 70% default baseline
-  // (FF = +179/255 = 70.2%) instead of boosting to 96.5% (246).
-  if (!m.hasEncoderFeedback) {
-    m.lastFF = ffTerm;
+  // Stage 1: Before encoder feedback arrives (or during 1.0s warmup at 70% power),
+  // hold at 70% default power (PWM = 179/255 = 70.2%) and auto-lock the motor's
+  // unloaded free-running RPM at 70% power so that any hand resistance (luc can)
+  // immediately causes a visible RPM drop and PID PWM boost (70% -> 100%)!
+  if (!m.hasEncoderFeedback ||
+      (AUTO_LOCK_70PCT_BASELINE_RPM && !m.baselineLocked && !m.userManualSetpoint)) {
+    const double basePwm = static_cast<double>(MOTOR_RUN_PWM);
+    m.lastFF = basePwm;
     m.lastP = 0.0;
     m.lastI = 0.0;
     m.lastD = 0.0;
     m.integral = 0.0;
     m.prevError = 0.0;
-    m.prevRpmFilt = 0.0;
-    const double baseLimited =
-        constrain(ffTerm, static_cast<double>(PID_PWM_MIN),
-                  static_cast<double>(PID_PWM_MAX));
-    setMotorOutput(m, baseLimited);
+    m.prevRpmFilt = m.rpmFilt;
+    setMotorOutput(m, basePwm);
+
+    if (m.hasEncoderFeedback && fabs(m.rpmFilt) > 15.0) {
+      m.baselineWarmupTicks++;
+      if (m.baselineWarmupTicks >= 20) {
+        m.setpointRpm = constrain(fabs(m.rpmFilt), 30.0, 220.0);
+        m.kff = basePwm / m.setpointRpm;
+        m.baselineLocked = true;
+        dualPrintf(
+            "# [AUTO-LOCK Side %s] Unloaded speed at 70%% power (PWM=%d) locked at "
+            "SP_%s = %.1f RPM! Apply hand resistance (luc can) now!\n",
+            m.label, MOTOR_RUN_PWM, m.label, m.setpointRpm);
+      }
+    }
     return true;
   }
 
+  const double ffTerm = m.kff * m.setpointRpm;
   const double error = m.setpointRpm - m.rpmFilt;
   const double dMeasurement = (m.rpmFilt - m.prevRpmFilt) / dt;
   const double pTerm = m.kp * error;
   const double dTerm = -m.kd * dMeasurement;
 
-  const double candidateIntegral = constrain(
-      m.integral + m.ki * error * dt, -PID_INTEGRAL_LIMIT, PID_INTEGRAL_LIMIT);
-  const double candidateTotal = ffTerm + pTerm + candidateIntegral + dTerm;
-  const double candidateLimited =
-      constrain(candidateTotal, static_cast<double>(PID_PWM_MIN),
-                static_cast<double>(PID_PWM_MAX));
-
-  if (candidateTotal == candidateLimited ||
-      (candidateTotal > PID_PWM_MAX && error < 0.0) ||
-      (candidateTotal < PID_PWM_MIN && error > 0.0)) {
-    m.integral = candidateIntegral;
-  }
+  // Dynamic integral clamping so FF + P + I + D can smoothly reach 255 (100%)
+  // under load resistance without windup overshoot when load is released.
+  const double maxAllowedI =
+      fmin(PID_INTEGRAL_LIMIT,
+           fmax(0.0, static_cast<double>(PID_PWM_MAX) - (ffTerm + pTerm + dTerm)));
+  const double minAllowedI =
+      fmax(-PID_INTEGRAL_LIMIT,
+           fmin(0.0, static_cast<double>(PID_PWM_MIN) - (ffTerm + pTerm + dTerm)));
+  m.integral = constrain(m.integral + m.ki * error * dt, minAllowedI, maxAllowedI);
 
   const double rawOutput = ffTerm + pTerm + m.integral + dTerm;
   const double withDeadzone = applyDeadzone(m, rawOutput, m.setpointRpm);
@@ -596,25 +681,6 @@ bool runMotorPid(MotorChannel &m, double dt) {
   m.prevError = error;
   m.prevRpmFilt = m.rpmFilt;
   setMotorOutput(m, limited);
-
-  // Auto-correct encoder direction sign if measured RPM is opposite to PWM
-  if ((limited >= 90.0 && m.rpmFilt < -20.0) ||
-      (limited <= -90.0 && m.rpmFilt > 20.0)) {
-    m.oppositePolarityTicks++;
-    if (m.oppositePolarityTicks >= 6) {
-      m.encoderDirectionSign = -m.encoderDirectionSign;
-      m.rpm = -m.rpm;
-      m.rpmFilt = -m.rpmFilt;
-      m.prevRpmFilt = m.rpmFilt;
-      m.oppositePolarityTicks = 0;
-      dualPrintf(
-          "# [AUTO-FIX Side %s] Inverted encoder polarity detected -> "
-          "Auto-flipped DIR_%s to %+d!\n",
-          m.label, m.label, m.encoderDirectionSign);
-    }
-  } else {
-    m.oppositePolarityTicks = 0;
-  }
 
   return true;
 }
@@ -702,25 +768,38 @@ void updateSelfTest() {
   }
 }
 
-const char *evaluateSideLoadStatus(const MotorChannel &m) {
+void formatSideLoadStatus(const MotorChannel &m, char *outBuf, size_t cap) {
   const double absPwm = fabs(m.pwmCommand);
   if (absPwm < 5.0) {
-    return "DANG DUNG (PWM=0)";
+    snprintf(outBuf, cap, "DANG DUNG (PWM=0)");
+    return;
   }
   if (!m.hasEncoderFeedback) {
-    return "CHAY MAC DINH 70% (Chua co xung Enc -> Giu 70% = 179/255)";
+    snprintf(outBuf, cap,
+             "CHAY 70%% MAC DINH (PWM=179 | Chua co xung Enc GPIO%d/%d -> RPM=0)",
+             m.pinEncA, m.pinEncB);
+    return;
   }
   if (controlMode == MODE_PID || controlMode == MODE_AUTOTEST) {
-    const double err = m.setpointRpm - m.rpmFilt;
-    if (absPwm >= 245.0 && err > 15.0) {
-      return ">>> [MAX XUNG 100%] LUC CAN RAT LON (Dang day 255/255!) <<<";
+    const double rpmDrop = m.setpointRpm - m.rpmFilt;
+    const double pidBoost = m.lastP + m.lastI;
+    if (absPwm >= 245.0 && rpmDrop > 10.0) {
+      snprintf(outBuf, cap,
+               ">>> [MAX 100%% XUNG] CO LUC CAN LON: RPM giam -%.1f -> Tang PWM +%.0f! <<<",
+               rpmDrop, pidBoost);
+      return;
     }
-    if ((m.lastP + m.lastI) >= 20.0 || (err > 6.0 && absPwm > fabs(m.lastFF) + 15.0)) {
-      return ">>> CO LUC CAN -> PID DANG TANG XUNG (>70%) DE GIU TOC DO! <<<";
+    if (rpmDrop >= 5.0 || pidBoost >= 15.0) {
+      snprintf(outBuf, cap,
+               ">>> CO LUC CAN: RPM giam -%.1f RPM -> PID tang xung +%.0f PWM! <<<",
+               fmax(0.0, rpmDrop), fmax(0.0, pidBoost));
+      return;
     }
-    return "ON DINH (Dang bam toc do muc tieu)";
+    snprintf(outBuf, cap, "KHONG TAI / ON DINH (RPM bam %.1f, xung ~70%%)",
+             m.setpointRpm);
+    return;
   }
-  return "OPEN_LOOP (Xung PWM co dinh)";
+  snprintf(outBuf, cap, "OPEN_LOOP (Xung co dinh)");
 }
 
 void printSidePulseReport(const MotorChannel &m, long totalEncCount,
@@ -730,17 +809,21 @@ void printSidePulseReport(const MotorChannel &m, long totalEncCount,
   const double pwm = m.pwmCommand;
   const double pct = (fabs(pwm) / 255.0) * 100.0;
   const char *dirStr = (pwm > 0.5) ? "FWD" : ((pwm < -0.5) ? "REV" : "STP");
+  const double rpmErr = m.setpointRpm - m.rpmFilt;
+
+  char statusText[112];
+  formatSideLoadStatus(m, statusText, sizeof(statusText));
 
   dualPrintf(
-      "#   SIDE %s (GPIO%2d/%2d): Xung PWM=%+4.0f/255 (%5.1f%% %s) [%s=%3d, %s=%3d] "
+      "#   SIDE %s (GPIO%2d/%2d): Xung PWM=%+4.0f/255 (%5.1f%% %s) [%s=%3d,%s=%3d] "
       "| PID[FF=%+4.0f P=%+4.0f I=%+4.0f D=%+3.0f] "
-      "| SP=%5.1f -> RPM=%5.1f "
+      "| SP=%5.1f | RPM=%5.1f (lech %+5.1f) "
       "| Xung Enc%s(%d,%d): cnt=%6ld (d=%+4ld/50ms, edg=%lu/%lu, lvl=%d/%d) "
       "| %s\n",
       m.label, m.pinIn1, m.pinIn2, pwm, pct, dirStr, in1Name, m.lastDutyIn1,
       in2Name, m.lastDutyIn2, m.lastFF, m.lastP, m.lastI, m.lastD,
-      m.setpointRpm, m.rpmFilt, m.label, m.pinEncA, m.pinEncB, totalEncCount,
-      m.encoderDelta, edgA, edgB, lvlA, lvlB, evaluateSideLoadStatus(m));
+      m.setpointRpm, m.rpmFilt, -rpmErr, m.label, m.pinEncA, m.pinEncB,
+      totalEncCount, m.encoderDelta, edgA, edgB, lvlA, lvlB, statusText);
 }
 
 void printHeartbeat() {
@@ -767,12 +850,11 @@ void printHeartbeat() {
   printSidePulseReport(motorA, readEncoderCountA(), e4, e5, lvl4, lvl5, "IN1", "IN2");
   printSidePulseReport(motorB, readEncoderCountB(), e6, e7, lvl6, lvl7, "IN3", "IN4");
 
-  // If any other GPIO on the board is receiving encoder pulses, report it!
   bool foundOtherPin = false;
   for (int i = 0; i < kScanPinCount; ++i) {
     if (scanToggleCount[i] >= 10) {
       if (!foundOtherPin) {
-        dualPrintf("#   [GPIO SCANNER] Phat hien xung tren chan khac: ");
+        dualPrintf("#   [GPIO SCANNER] Phat hien xung Encoder tren chan khac: ");
         foundOtherPin = true;
       }
       dualPrintf("GPIO%d(%lu xung) ", kScanPins[i], scanToggleCount[i]);
@@ -796,7 +878,7 @@ void printHelp() {
   dualPrintln("# ---------------- ESP32-S3 DUAL JGB37-545 COMMANDS ----------------");
   dualPrintln("# pct=X / pcta=X / pctb=X : Set power % (-100..100%, default 70%)");
   dualPrintln("# pwm=X / pwma=X / pwmb=X : Open-loop PWM (-255..255, 70% = 179)");
-  dualPrintln("# sp=X / spa=X / spb=X : Closed-loop PID RPM (test luc can!)");
+  dualPrintln("# sp=X / spa=X / spb=X : Set target PID RPM (test luc can!)");
   dualPrintln("# selftest             : Run CH1 Fwd/Rev -> CH2 Fwd/Rev -> Both test");
   dualPrintln("# stop / status / help : Stop motors, print status, or print help");
   dualPrintln("# zero                 : Zero BOTH encoders & stop motors for cal");
@@ -1154,6 +1236,8 @@ void handleCommandLine(String line) {
     dualPrintf("# [OK] lpfAlpha = %.2f\n", lpfAlpha);
   } else if (name == "sp") {
     motorA.setpointRpm = motorB.setpointRpm = value;
+    motorA.userManualSetpoint = motorB.userManualSetpoint = true;
+    motorA.baselineLocked = motorB.baselineLocked = true;
     motorA.activeInTest = motorB.activeInTest = true;
     if (controlMode != MODE_PID) {
       resetMotorPidState(motorA);
@@ -1163,6 +1247,8 @@ void handleCommandLine(String line) {
     dualPrintf("# [OK] setpointRpm (A&B) = %.2f RPM (MODE=PID)\n", value);
   } else if (name == "spa") {
     motorA.setpointRpm = value;
+    motorA.userManualSetpoint = true;
+    motorA.baselineLocked = true;
     motorA.activeInTest = true;
     if (controlMode != MODE_PID) {
       resetMotorPidState(motorA);
@@ -1172,6 +1258,8 @@ void handleCommandLine(String line) {
                motorA.setpointRpm, motorB.setpointRpm);
   } else if (name == "spb") {
     motorB.setpointRpm = value;
+    motorB.userManualSetpoint = true;
+    motorB.baselineLocked = true;
     motorB.activeInTest = true;
     if (controlMode != MODE_PID) {
       resetMotorPidState(motorB);
@@ -1377,8 +1465,18 @@ void loop() {
     const uint32_t elapsedUs = now - lastRpmTimeUs;
     const double dt = static_cast<double>(elapsedUs) / 1000000.0;
 
-    sampleMotorRpm(motorA, readEncoderCountA(), dt);
-    sampleMotorRpm(motorB, readEncoderCountB(), dt);
+    unsigned long curEdgA_ChA, curEdgA_ChB, curEdgB_ChA, curEdgB_ChB;
+    portENTER_CRITICAL(&encoderMuxA);
+    curEdgA_ChA = edgesA_ChA;
+    curEdgA_ChB = edgesA_ChB;
+    portEXIT_CRITICAL(&encoderMuxA);
+    portENTER_CRITICAL(&encoderMuxB);
+    curEdgB_ChA = edgesB_ChA;
+    curEdgB_ChB = edgesB_ChB;
+    portEXIT_CRITICAL(&encoderMuxB);
+
+    sampleMotorRpm(motorA, readEncoderCountA(), curEdgA_ChA, curEdgA_ChB, dt);
+    sampleMotorRpm(motorB, readEncoderCountB(), curEdgB_ChA, curEdgB_ChB, dt);
 
     lastRpmTimeUs = now;
     lastPidDt = dt;
