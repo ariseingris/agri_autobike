@@ -65,9 +65,9 @@ struct StepStage {
 constexpr int AUTOTEST_STAGE_COUNT = 5;
 const StepStage kDefaultAutoTest[AUTOTEST_STAGE_COUNT] = {
     {0.0, 2000},
-    {100.0, 4000},
-    {180.0, 4000},
-    {100.0, 4000},
+    {80.0, 4000},
+    {140.0, 4000},
+    {80.0, 4000},
     {0.0, 2000},
 };
 
