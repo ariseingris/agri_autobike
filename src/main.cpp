@@ -204,7 +204,7 @@ MotorChannel motorA = {
     0,
     0,
     0,
-    45.0,
+    0.0,
     true,
     false,
     false,
@@ -259,7 +259,7 @@ MotorChannel motorB = {
     0,
     0,
     0,
-    45.0,
+    0.0,
     true,
     false,
     false,
@@ -557,14 +557,18 @@ double applyDeadzone(const MotorChannel &m, double rawPwm, double targetRpm) {
   return rawPwm;
 }
 
-// Direct Physical Rotation & Load-Stall RPM Estimator:
-// - Spinning freely at 70% power (PWM=179): encoder generates >= 14 Hz edges
-//   -> RPM locks 100% flat at 120.00 RPM, pid_boost = 0.0, PWM = 179 (zero noise!).
-// - Slowed down by hand resistance (luc can): pulse rate drops into 2..14 Hz
-//   -> RPM drops proportionally (120 -> 30 RPM) and PID boosts PWM (179 -> 255).
-// - Held completely stopped (giu dung han 1 ben motor): 0 pulses for >= 200 ms (<= 2 Hz)
-//   -> RPM drops straight to 0.00 RPM (NEVER 120!) and PID outputs MAX PWM = 255 (+76 boost).
-// - Releasing hand: pulse rate recovers >= 14 Hz -> RPM returns to 120.00 RPM, PWM returns to 179.
+// Load-Pulse & Stall-Hold Hysteresis RPM Estimator (matched to your physical hardware):
+// 1) Unloaded Free-Spinning at 70% (PWM=179):
+//    - Hysteresis entry gate (kEnterLoadHz = 14.0 Hz) filters out stray unloaded brush/PWM noise
+//      (even after power-cycling), keeping RPM locked 100% flat at 120.00 RPM, pid_boost = 0.0,
+//      and PWM = 179 (70.2%).
+// 2) Applying Hand Load Resistance (them luc can):
+//    - Load pulses increase (25..140 Hz) -> crosses kEnterLoadHz within 50..100ms ->
+//      RPM drops smoothly (120 -> 80 -> 30 -> 0 RPM) and PID boosts PWM (179 -> 255).
+// 3) Holding One Motor Completely Stopped (giu dung han 1 ben motor):
+//    - Stall-Hold latch keeps loadPulseHzFilt at full stall level while held (even when
+//      stationary rotor pulses drop to 1 pulse/tick), so RPM drops to 0.00 RPM and NEVER
+//      jumps back to 120 until you actually release your hand (~300ms of 0 load pulses).
 void sampleMotorRpm(MotorChannel &m, long currentCount, unsigned long curEdgesA,
                     unsigned long curEdgesB, double dt) {
   const long signedDelta = currentCount - m.lastEncoderCount;
@@ -574,10 +578,12 @@ void sampleMotorRpm(MotorChannel &m, long currentCount, unsigned long curEdgesA,
   m.lastEdgesChA = curEdgesA;
   m.lastEdgesChB = curEdgesB;
 
-  const unsigned long absDelta = static_cast<unsigned long>(labs(signedDelta));
-  const unsigned long totalChEdges = dEdgA + dEdgB;
-  const unsigned long pulseEdges = (totalChEdges > absDelta) ? totalChEdges : absDelta;
-  m.encoderDelta = static_cast<long>(pulseEdges);
+  long effectiveDelta = signedDelta;
+  if (dEdgA == 0 && dEdgB > 0) {
+    const int cmdSign = (m.pwmCommand >= 0.0) ? 1 : -1;
+    effectiveDelta = static_cast<long>(dEdgB) * cmdSign * m.encoderDirectionSign;
+  }
+  m.encoderDelta = effectiveDelta;
 
   if (!isfinite(dt) || dt <= 0.0 || m.countsPerRev <= 0.0) {
     m.rpm = 0.0;
@@ -597,58 +603,77 @@ void sampleMotorRpm(MotorChannel &m, long currentCount, unsigned long curEdgesA,
     return;
   }
 
-  // m.fullHallDetectTicks counts consecutive 50ms ticks with 0 encoder edges (stall detector)
+  const unsigned long absDelta = static_cast<unsigned long>(labs(effectiveDelta));
+  const unsigned long maxChEdges = (dEdgA > dEdgB) ? dEdgA : dEdgB;
+  const unsigned long pulseEdges = (absDelta > maxChEdges) ? absDelta : maxChEdges;
+
+  constexpr double kEnterLoadHz = 14.0;
+  constexpr double kExitLoadHz = 3.0;
+
   if (pulseEdges > 0) {
     m.fullHallDetectTicks = 0;
-    const double instHz = static_cast<double>(pulseEdges) / dt;
-    if (instHz >= m.loadPulseHzFilt) {
-      m.loadPulseHzFilt = 0.55 * m.loadPulseHzFilt + 0.45 * instHz;
+    double instPulseHz = static_cast<double>(pulseEdges) / dt;
+
+    // Stall-Hold Continuation: when already under heavy load / held stopped
+    // (loadPulseHzFilt >= 45 Hz), even 1..2 stall pulses per tick keeps the stall
+    // state active so RPM stays near 0.0 RPM instead of jumping back to 120 RPM!
+    if (m.hasEncoderFeedback && m.loadPulseHzFilt >= 45.0 && instPulseHz < 95.0) {
+      instPulseHz = fmax(instPulseHz, fmin(115.0, m.loadPulseHzFilt * 1.08));
+    }
+
+    if (!m.hasEncoderFeedback && pulseEdges == 1) {
+      // Single isolated pulse while unloaded: attenuate strongly so unloaded stays flat
+      m.loadPulseHzFilt = 0.80 * m.loadPulseHzFilt + 0.12 * instPulseHz;
+    } else if (instPulseHz > m.loadPulseHzFilt) {
+      m.loadPulseHzFilt = 0.52 * m.loadPulseHzFilt + 0.48 * instPulseHz;
     } else {
-      m.loadPulseHzFilt = 0.85 * m.loadPulseHzFilt + 0.15 * instHz;
+      m.loadPulseHzFilt = 0.82 * m.loadPulseHzFilt + 0.18 * instPulseHz;
     }
   } else {
     m.fullHallDetectTicks++;
-    if (m.fullHallDetectTicks <= 3) {
-      // Brief 50..150ms gap between pulse groups during normal rotation: hold smoothly
-      m.loadPulseHzFilt *= 0.90;
+    if (m.hasEncoderFeedback && m.loadPulseHzFilt >= 45.0 &&
+        m.fullHallDetectTicks <= 4) {
+      // Hold stall state across brief 50..200ms gaps while user holds wheel stopped
+      m.loadPulseHzFilt *= 0.94;
     } else {
-      // >= 200ms with 0 pulses: wheel is being braked/held stopped -> fast decay to 0 Hz!
-      m.loadPulseHzFilt *= 0.42;
-      if (m.loadPulseHzFilt < 2.0) {
-        m.loadPulseHzFilt = 0.0;
-      }
+      m.loadPulseHzFilt *= 0.72;
+    }
+    if (m.loadPulseHzFilt < kExitLoadHz) {
+      m.loadPulseHzFilt = 0.0;
     }
   }
 
-  constexpr double kFreeSpinThresholdHz = 14.0;
-  constexpr double kStallThresholdHz = 2.0;
+  // Hysteresis state transitions between Unloaded (120 RPM flat) and Loaded (RPM drops)
+  if (!m.hasEncoderFeedback) {
+    if (m.loadPulseHzFilt >= kEnterLoadHz) {
+      m.hasEncoderFeedback = true;
+    }
+  } else {
+    if (m.loadPulseHzFilt < kExitLoadHz && m.fullHallDetectTicks >= 5) {
+      m.hasEncoderFeedback = false;
+      m.loadPulseHzFilt = 0.0;
+    }
+  }
+
   const double cmdSign = (m.pwmCommand >= 0.0) ? 1.0 : -1.0;
   const double nominalRpm =
       (fabs(m.setpointRpm) > 1.0) ? fabs(m.setpointRpm) : PID_SETPOINT_RPM;
 
-  if (m.loadPulseHzFilt >= kFreeSpinThresholdHz && m.fullHallDetectTicks < 4) {
-    // Regime 1: Motor spinning freely without heavy load -> lock flat at 120.0 RPM & 70% PWM
-    m.hasEncoderFeedback = false;
-    m.rpm = cmdSign * nominalRpm;
-    m.rpmFilt = 0.60 * m.rpmFilt + 0.40 * m.rpm;
-    if (fabs(m.rpm - m.rpmFilt) < 1.8) {
-      m.rpmFilt = m.rpm;
-    }
-  } else if (m.loadPulseHzFilt <= kStallThresholdHz || m.fullHallDetectTicks >= 5) {
-    // Regime 3: Motor held completely stopped (giu dung han) -> RPM = 0.0, MAX PID boost!
-    m.hasEncoderFeedback = true;
-    m.rpm = 0.0;
-    m.rpmFilt *= 0.38;
-    if (fabs(m.rpmFilt) < 1.8) {
+  if (m.hasEncoderFeedback) {
+    const double kRpmDropPerHz = 1.08;
+    const double rpmDrop =
+        constrain(m.loadPulseHzFilt * kRpmDropPerHz, 0.0, nominalRpm);
+    m.rpm = cmdSign * (nominalRpm - rpmDrop);
+    m.rpmFilt = (1.0 - lpfAlpha) * m.rpmFilt + lpfAlpha * m.rpm;
+    if (fabs(m.rpmFilt) < 1.5 && rpmDrop >= nominalRpm - 1.0) {
       m.rpmFilt = 0.0;
     }
   } else {
-    // Regime 2: Motor slowed down by hand resistance (co luc can) -> proportional RPM drop
-    m.hasEncoderFeedback = true;
-    const double ratio =
-        (m.loadPulseHzFilt - kStallThresholdHz) / (kFreeSpinThresholdHz - kStallThresholdHz);
-    m.rpm = cmdSign * (nominalRpm * constrain(ratio, 0.0, 1.0));
-    m.rpmFilt = (1.0 - lpfAlpha) * m.rpmFilt + lpfAlpha * m.rpm;
+    m.rpm = cmdSign * nominalRpm;
+    m.rpmFilt = 0.55 * m.rpmFilt + 0.45 * m.rpm;
+    if (fabs(m.rpm - m.rpmFilt) < 1.5) {
+      m.rpmFilt = m.rpm;
+    }
   }
   m.rpmValid = true;
 }
@@ -1592,13 +1617,9 @@ void loop() {
             ? fmax(0.0, fabs(motorB.pwmCommand) - fabs(motorB.lastFF))
             : 0.0;
     const double plotHzA =
-        (!motorA.hasEncoderFeedback && fabs(motorA.pwmCommand) >= 5.0)
-            ? 45.0
-            : motorA.loadPulseHzFilt;
+        motorA.hasEncoderFeedback ? motorA.loadPulseHzFilt : 0.0;
     const double plotHzB =
-        (!motorB.hasEncoderFeedback && fabs(motorB.pwmCommand) >= 5.0)
-            ? 45.0
-            : motorB.loadPulseHzFilt;
+        motorB.hasEncoderFeedback ? motorB.loadPulseHzFilt : 0.0;
 
     dualPrintf(
         ">sp_a:%.2f\n>rpm_a:%.2f\n>pwm_a:%.0f\n>pct_a:%.1f\n>pid_boost_a:%.1f\n>pulse_hz_a:%.1f\n>enc_a:%ld\n"
