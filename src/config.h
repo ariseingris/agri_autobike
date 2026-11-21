@@ -37,7 +37,7 @@ constexpr int PWM_RESOLUTION_BITS = 8;   // Duty range: 0..255
 constexpr uint32_t RPM_SAMPLE_TIME_US = 50000;      // 50 ms (20 Hz control loop)
 constexpr uint32_t TELEMETRY_INTERVAL_US = 50000;   // 50 ms (20 Hz Teleplot when plot=1)
 constexpr uint32_t HEARTBEAT_INTERVAL_MS = 500;     // 500 ms per-side pulse & load report
-constexpr uint32_t ENCODER_GLITCH_FILTER_US = 120;  // Filter out L298N PWM switching noise (<120 us)
+constexpr uint32_t ENCODER_GLITCH_FILTER_US = 15;   // 15 us glitch filter (captures all Hall edges)
 
 #ifndef DEBUG_PLOT
 #define DEBUG_PLOT 1
