@@ -40,7 +40,7 @@ constexpr uint32_t HEARTBEAT_INTERVAL_MS = 500;     // 500 ms per-side pulse & l
 constexpr uint32_t ENCODER_GLITCH_FILTER_US = 15;   // Ignore edges <15 us apart
 
 #ifndef DEBUG_PLOT
-#define DEBUG_PLOT 0
+#define DEBUG_PLOT 1
 #endif
 
 // ============================================================================

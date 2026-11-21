@@ -1623,14 +1623,18 @@ void loop() {
         (controlMode == MODE_PID || controlMode == MODE_AUTOTEST);
     const double spA = (pidActive && motorA.activeInTest) ? motorA.setpointRpm : 0.0;
     const double spB = (pidActive && motorB.activeInTest) ? motorB.setpointRpm : 0.0;
+    const double pctA = (fabs(motorA.pwmCommand) / 255.0) * 100.0;
+    const double pctB = (fabs(motorB.pwmCommand) / 255.0) * 100.0;
+    const double boostA = motorA.lastP + motorA.lastI;
+    const double boostB = motorB.lastP + motorB.lastI;
 
     dualPrintf(
-        ">sp_a:%.2f\n>rpm_a:%.2f\n>rpm_filt_a:%.2f\n>pwm_a:%.0f\n>enc_a:%ld\n"
-        ">sp_b:%.2f\n>rpm_b:%.2f\n>rpm_filt_b:%.2f\n>pwm_b:%.0f\n>enc_b:%ld\n"
-        ">mode:%d\n",
-        spA, motorA.rpm, motorA.rpmFilt, motorA.pwmCommand, readEncoderCountA(),
-        spB, motorB.rpm, motorB.rpmFilt, motorB.pwmCommand, readEncoderCountB(),
-        static_cast<int>(controlMode));
+        ">sp_a:%.2f\n>rpm_a:%.2f\n>pwm_a:%.0f\n>pct_a:%.1f\n>pid_boost_a:%.1f\n>pulse_hz_a:%.1f\n>enc_a:%ld\n"
+        ">sp_b:%.2f\n>rpm_b:%.2f\n>pwm_b:%.0f\n>pct_b:%.1f\n>pid_boost_b:%.1f\n>pulse_hz_b:%.1f\n>enc_b:%ld\n",
+        spA, motorA.rpmFilt, motorA.pwmCommand, pctA, boostA,
+        motorA.loadPulseHzFilt, readEncoderCountA(),
+        spB, motorB.rpmFilt, motorB.pwmCommand, pctB, boostB,
+        motorB.loadPulseHzFilt, readEncoderCountB());
   }
 
   vTaskDelayUntil(&lastWakeTime, pdMS_TO_TICKS(1));
