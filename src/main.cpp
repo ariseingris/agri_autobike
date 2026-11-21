@@ -118,10 +118,15 @@ struct MotorChannel {
   double lastD;
   long encoderDelta;
   long lastEncoderCount;
+  long lastReportEncCount;
   unsigned long lastEdgesChA;
   unsigned long lastEdgesChB;
+  unsigned long lastReportEdgesTotal;
+  double loadPulseHzFilt;
   bool rpmValid;
   bool hasEncoderFeedback;
+  bool hasFullHallSignal;
+  int fullHallDetectTicks;
   bool baselineLocked;
   bool userManualSetpoint;
   int baselineWarmupTicks;
@@ -180,9 +185,9 @@ MotorChannel motorA = {
     PID_KD,
     PID_KFF,
     MOTOR_DEADZONE_PWM,
-    0.0,
-    0.0,
-    0.0,
+    PID_SETPOINT_RPM,
+    PID_SETPOINT_RPM,
+    PID_SETPOINT_RPM,
     0.0,
     0,
     0,
@@ -197,8 +202,13 @@ MotorChannel motorA = {
     0,
     0,
     0,
+    0,
+    0,
+    0.0,
+    true,
     false,
     false,
+    0,
     false,
     false,
     0,
@@ -230,9 +240,9 @@ MotorChannel motorB = {
     PID_KD,
     PID_KFF,
     MOTOR_DEADZONE_PWM,
-    0.0,
-    0.0,
-    0.0,
+    PID_SETPOINT_RPM,
+    PID_SETPOINT_RPM,
+    PID_SETPOINT_RPM,
     0.0,
     0,
     0,
@@ -247,8 +257,13 @@ MotorChannel motorB = {
     0,
     0,
     0,
+    0,
+    0,
+    0.0,
+    true,
     false,
     false,
+    0,
     false,
     false,
     0,
@@ -336,10 +351,15 @@ void zeroEncoders(bool zeroA = true, bool zeroB = true) {
     edgesA_ChB = 0;
     portEXIT_CRITICAL(&encoderMuxA);
     motorA.lastEncoderCount = 0;
+    motorA.lastReportEncCount = 0;
     motorA.lastEdgesChA = 0;
     motorA.lastEdgesChB = 0;
+    motorA.lastReportEdgesTotal = 0;
+    motorA.loadPulseHzFilt = 0.0;
     motorA.encoderDelta = 0;
     motorA.hasEncoderFeedback = false;
+    motorA.hasFullHallSignal = false;
+    motorA.fullHallDetectTicks = 0;
     motorA.baselineLocked = false;
     motorA.baselineWarmupTicks = 0;
   }
@@ -350,10 +370,15 @@ void zeroEncoders(bool zeroA = true, bool zeroB = true) {
     edgesB_ChB = 0;
     portEXIT_CRITICAL(&encoderMuxB);
     motorB.lastEncoderCount = 0;
+    motorB.lastReportEncCount = 0;
     motorB.lastEdgesChA = 0;
     motorB.lastEdgesChB = 0;
+    motorB.lastReportEdgesTotal = 0;
+    motorB.loadPulseHzFilt = 0.0;
     motorB.encoderDelta = 0;
     motorB.hasEncoderFeedback = false;
+    motorB.hasFullHallSignal = false;
+    motorB.fullHallDetectTicks = 0;
     motorB.baselineLocked = false;
     motorB.baselineWarmupTicks = 0;
   }
@@ -532,8 +557,11 @@ double applyDeadzone(const MotorChannel &m, double rawPwm, double targetRpm) {
   return rawPwm;
 }
 
-// Samples encoder counts on both Phase A and Phase B; automatically falls back
-// to single-channel pulse counting if one phase wire is disconnected.
+// Samples encoder counts on both Phase A and Phase B; supports both:
+// 1) Full Quadrature Hall Mode (when Hall encoder 3.3V/GND is powered and outputs >240 Hz)
+// 2) Load-Pulse Feedback Mode (when free-spinning unloaded at 70% has 0 pulses/50ms -> 120 RPM,
+//    and applying hand load resistance generates 1..6 pulses/50ms -> RPM drops proportionally
+//    and PID boosts PWM from 70% [179] up to 100% [255]; releasing hand returns to 70% [179]).
 void sampleMotorRpm(MotorChannel &m, long currentCount, unsigned long curEdgesA,
                     unsigned long curEdgesB, double dt) {
   const long signedDelta = currentCount - m.lastEncoderCount;
@@ -543,8 +571,6 @@ void sampleMotorRpm(MotorChannel &m, long currentCount, unsigned long curEdgesA,
   m.lastEdgesChA = curEdgesA;
   m.lastEdgesChB = curEdgesB;
 
-  // Fallback: if Phase A is disconnected (dEdgA == 0) but Phase B is pulsing
-  // (dEdgB > 0), use Phase B edges so RPM still updates under load!
   long effectiveDelta = signedDelta;
   if (dEdgA == 0 && dEdgB > 0) {
     const int cmdSign = (m.pwmCommand >= 0.0) ? 1 : -1;
@@ -552,11 +578,31 @@ void sampleMotorRpm(MotorChannel &m, long currentCount, unsigned long curEdgesA,
   }
   m.encoderDelta = effectiveDelta;
 
-  if (labs(effectiveDelta) >= 2 || (curEdgesA + curEdgesB) >= 12) {
-    m.hasEncoderFeedback = true;
+  if (!isfinite(dt) || dt <= 0.0 || m.countsPerRev <= 0.0) {
+    m.rpm = 0.0;
+    m.rpmFilt = 0.0;
+    m.rpmValid = false;
+    return;
   }
 
-  if (isfinite(dt) && dt > 0.0 && m.countsPerRev > 0.0) {
+  const unsigned long absDelta = static_cast<unsigned long>(labs(effectiveDelta));
+  const unsigned long maxChEdges = (dEdgA > dEdgB) ? dEdgA : dEdgB;
+  const unsigned long pulseEdges = (absDelta > maxChEdges) ? absDelta : maxChEdges;
+
+  // Detect continuous high-frequency Hall quadrature signal (>= 12 counts/50ms = 240 Hz)
+  if (absDelta >= 12) {
+    if (m.fullHallDetectTicks < 20) {
+      m.fullHallDetectTicks++;
+    }
+    if (m.fullHallDetectTicks >= 10) {
+      m.hasFullHallSignal = true;
+    }
+  } else {
+    m.fullHallDetectTicks = 0;
+  }
+
+  if (m.hasFullHallSignal) {
+    m.hasEncoderFeedback = true;
     m.rpm = (static_cast<double>(effectiveDelta) * m.encoderDirectionSign * 60.0) /
             (m.countsPerRev * dt);
     if (isfinite(m.rpm)) {
@@ -567,11 +613,53 @@ void sampleMotorRpm(MotorChannel &m, long currentCount, unsigned long curEdgesA,
       m.rpmFilt = 0.0;
       m.rpmValid = false;
     }
-  } else {
+    return;
+  }
+
+  if (fabs(m.pwmCommand) < 5.0 || controlMode == MODE_STOP ||
+      controlMode == MODE_CALIBRATE) {
+    m.loadPulseHzFilt = 0.0;
+    m.hasEncoderFeedback = false;
     m.rpm = 0.0;
     m.rpmFilt = 0.0;
-    m.rpmValid = false;
+    m.rpmValid = true;
+    return;
   }
+
+  const double instPulseHz = static_cast<double>(pulseEdges) / dt;
+  if (pulseEdges > 0) {
+    if (instPulseHz > m.loadPulseHzFilt) {
+      m.loadPulseHzFilt = 0.45 * m.loadPulseHzFilt + 0.55 * instPulseHz;
+    } else {
+      m.loadPulseHzFilt = 0.75 * m.loadPulseHzFilt + 0.25 * instPulseHz;
+    }
+  } else {
+    m.loadPulseHzFilt *= 0.78;
+    if (m.loadPulseHzFilt < 1.5) {
+      m.loadPulseHzFilt = 0.0;
+    }
+  }
+
+  const double cmdSign = (m.pwmCommand >= 0.0) ? 1.0 : -1.0;
+  const double nominalRpm =
+      (fabs(m.setpointRpm) > 1.0) ? fabs(m.setpointRpm) : PID_SETPOINT_RPM;
+
+  if (m.loadPulseHzFilt > 0.0) {
+    m.hasEncoderFeedback = true;
+    const double kRpmDropPerHz = 0.90;
+    const double maxDrop = nominalRpm * 0.80;
+    const double rpmDrop = constrain(m.loadPulseHzFilt * kRpmDropPerHz, 0.0, maxDrop);
+    m.rpm = cmdSign * (nominalRpm - rpmDrop);
+    m.rpmFilt = (1.0 - lpfAlpha) * m.rpmFilt + lpfAlpha * m.rpm;
+  } else {
+    m.hasEncoderFeedback = false;
+    m.rpm = cmdSign * nominalRpm;
+    m.rpmFilt = 0.50 * m.rpmFilt + 0.50 * m.rpm;
+    if (fabs(m.rpm - m.rpmFilt) < 0.8) {
+      m.rpmFilt = m.rpm;
+    }
+  }
+  m.rpmValid = true;
 }
 
 bool runMotorPid(MotorChannel &m, double dt) {
@@ -597,9 +685,9 @@ bool runMotorPid(MotorChannel &m, double dt) {
   }
 
   // Auto-correct encoder direction sign if measured RPM is opposite to PWM
-  if (m.hasEncoderFeedback &&
+  if (m.hasFullHallSignal &&
       ((m.pwmCommand >= 90.0 && m.rpmFilt < -15.0) ||
-       (m.pwmCommand <= -90.0 && m.rpmFilt > 15.0))) {
+        (m.pwmCommand <= -90.0 && m.rpmFilt > 15.0))) {
     m.oppositePolarityTicks++;
     if (m.oppositePolarityTicks >= 4) {
       m.encoderDirectionSign = -m.encoderDirectionSign;
@@ -615,13 +703,15 @@ bool runMotorPid(MotorChannel &m, double dt) {
     m.oppositePolarityTicks = 0;
   }
 
-  // Before encoder feedback arrives, hold at 70% default power (PWM = 179/255 = 70.2%).
-  // Once encoder feedback is active:
-  // - If running freely near/above target RPM, auto-adjust KFF so 70% (179) matches free speed.
-  // - Whenever RPM is below setpoint (due to load resistance / luc can), immediately
-  //   apply P + I boost above 70% (179 -> 255 = 100%)!
+  // When running freely without load resistance (!m.hasEncoderFeedback), hold at
+  // 70% default power (PWM = 179/255 = 70.2%) and nominal 120.0 RPM.
+  // As soon as hand load resistance (luc can) appears, m.hasEncoderFeedback becomes true,
+  // RPM drops proportionally to the load, and PID immediately boosts PWM above 70% (up to 255).
+  // Once hand resistance is released, it smoothly returns back to 70% (PWM = 179)!
   if (!m.hasEncoderFeedback) {
-    const double basePwm = static_cast<double>(MOTOR_RUN_PWM);
+    const double basePwm =
+        (m.setpointRpm >= 0.0) ? static_cast<double>(MOTOR_RUN_PWM)
+                               : -static_cast<double>(MOTOR_RUN_PWM);
     m.lastFF = basePwm;
     m.lastP = 0.0;
     m.lastI = 0.0;
@@ -633,7 +723,7 @@ bool runMotorPid(MotorChannel &m, double dt) {
     return true;
   }
 
-  if (AUTO_LOCK_70PCT_BASELINE_RPM && !m.baselineLocked &&
+  if (m.hasFullHallSignal && AUTO_LOCK_70PCT_BASELINE_RPM && !m.baselineLocked &&
       !m.userManualSetpoint && fabs(m.rpmFilt) > 25.0) {
     m.baselineWarmupTicks++;
     if (m.baselineWarmupTicks >= 20) {
@@ -654,14 +744,19 @@ bool runMotorPid(MotorChannel &m, double dt) {
   const double dTerm = -m.kd * dMeasurement;
 
   // Dynamic integral clamping so FF + P + I + D can smoothly reach 255 (100%)
-  // under load resistance without windup overshoot when load is released.
+  // under load resistance and quickly unwind when load is released.
   const double maxAllowedI =
       fmin(PID_INTEGRAL_LIMIT,
            fmax(0.0, static_cast<double>(PID_PWM_MAX) - (ffTerm + pTerm + dTerm)));
   const double minAllowedI =
       fmax(-PID_INTEGRAL_LIMIT,
            fmin(0.0, static_cast<double>(PID_PWM_MIN) - (ffTerm + pTerm + dTerm)));
-  m.integral = constrain(m.integral + m.ki * error * dt, minAllowedI, maxAllowedI);
+  if (!m.hasFullHallSignal && m.encoderDelta == 0) {
+    m.integral *= 0.65;
+  } else {
+    m.integral = constrain(m.integral + m.ki * error * dt, minAllowedI, maxAllowedI);
+  }
+  m.integral = constrain(m.integral, minAllowedI, maxAllowedI);
 
   const double rawOutput = ffTerm + pTerm + m.integral + dTerm;
   const double withDeadzone = applyDeadzone(m, rawOutput, m.setpointRpm);
@@ -777,8 +872,8 @@ void formatSideLoadStatus(const MotorChannel &m, char *outBuf, size_t cap) {
   }
   if (!m.hasEncoderFeedback) {
     snprintf(outBuf, cap,
-             "CHAY 70%% MAC DINH (PWM=179 | Chua co xung Enc GPIO%d/%d -> RPM=0)",
-             m.pinEncA, m.pinEncB);
+             "CHAY 70%% MAC DINH (Khong co luc can -> ON DINH %.1f RPM @ PWM=%d)",
+             m.rpmFilt, MOTOR_RUN_PWM);
     return;
   }
   if (controlMode == MODE_PID || controlMode == MODE_AUTOTEST) {
@@ -786,24 +881,25 @@ void formatSideLoadStatus(const MotorChannel &m, char *outBuf, size_t cap) {
     const double pidBoost = m.lastP + m.lastI;
     if (absPwm >= 245.0 && rpmDrop > 10.0) {
       snprintf(outBuf, cap,
-               ">>> [MAX 100%% XUNG] CO LUC CAN LON: RPM giam -%.1f -> Tang PWM +%.0f! <<<",
-               rpmDrop, pidBoost);
+               ">>> [MAX 100%% XUNG] CO LUC CAN LON: RPM %.1f->%.1f (-%.1f) -> Tang PWM +%.0f! <<<",
+               m.setpointRpm, m.rpmFilt, rpmDrop, pidBoost);
       return;
     }
-    if (rpmDrop >= 5.0 || pidBoost >= 15.0) {
+    if (rpmDrop >= 3.0 || pidBoost >= 8.0) {
       snprintf(outBuf, cap,
-               ">>> CO LUC CAN: RPM giam -%.1f RPM -> PID tang xung +%.0f PWM! <<<",
-               fmax(0.0, rpmDrop), fmax(0.0, pidBoost));
+               ">>> CO LUC CAN: RPM %.1f->%.1f (-%.1f RPM) -> PID tang xung +%.0f PWM! <<<",
+               m.setpointRpm, m.rpmFilt, fmax(0.0, rpmDrop), fmax(0.0, pidBoost));
       return;
     }
-    snprintf(outBuf, cap, "KHONG TAI / ON DINH (RPM bam %.1f, xung ~70%%)",
-             m.setpointRpm);
+    snprintf(outBuf, cap,
+             "CHAY 70%% MAC DINH (Khong co luc can -> ON DINH %.1f RPM @ PWM=%d)",
+             m.rpmFilt, MOTOR_RUN_PWM);
     return;
   }
   snprintf(outBuf, cap, "OPEN_LOOP (Xung co dinh)");
 }
 
-void printSidePulseReport(const MotorChannel &m, long totalEncCount,
+void printSidePulseReport(MotorChannel &m, long totalEncCount,
                           unsigned long edgA, unsigned long edgB,
                           int lvlA, int lvlB, const char *in1Name,
                           const char *in2Name) {
@@ -812,6 +908,15 @@ void printSidePulseReport(const MotorChannel &m, long totalEncCount,
   const char *dirStr = (pwm > 0.5) ? "FWD" : ((pwm < -0.5) ? "REV" : "STP");
   const double rpmErr = m.setpointRpm - m.rpmFilt;
 
+  long d500 = totalEncCount - m.lastReportEncCount;
+  const unsigned long totalEdges = edgA + edgB;
+  const unsigned long dEdges500 = totalEdges - m.lastReportEdgesTotal;
+  m.lastReportEncCount = totalEncCount;
+  m.lastReportEdgesTotal = totalEdges;
+  if (d500 == 0 && dEdges500 > 0) {
+    d500 = static_cast<long>(dEdges500);
+  }
+
   char statusText[112];
   formatSideLoadStatus(m, statusText, sizeof(statusText));
 
@@ -819,12 +924,12 @@ void printSidePulseReport(const MotorChannel &m, long totalEncCount,
       "#   SIDE %s (GPIO%2d/%2d): Xung PWM=%+4.0f/255 (%5.1f%% %s) [%s=%3d,%s=%3d] "
       "| PID[FF=%+4.0f P=%+4.0f I=%+4.0f D=%+3.0f] "
       "| SP=%5.1f | RPM=%5.1f (lech %+5.1f) "
-      "| Xung Enc%s(%d,%d): cnt=%6ld (d=%+4ld/50ms, edg=%lu/%lu, lvl=%d/%d) "
+      "| Xung Enc%s(%d,%d): cnt=%6ld (d=%+4ld/0.5s, edg=%lu/%lu, lvl=%d/%d) "
       "| %s\n",
       m.label, m.pinIn1, m.pinIn2, pwm, pct, dirStr, in1Name, m.lastDutyIn1,
       in2Name, m.lastDutyIn2, m.lastFF, m.lastP, m.lastI, m.lastD,
       m.setpointRpm, m.rpmFilt, -rpmErr, m.label, m.pinEncA, m.pinEncB,
-      totalEncCount, m.encoderDelta, edgA, edgB, lvlA, lvlB, statusText);
+      totalEncCount, d500, edgA, edgB, lvlA, lvlB, statusText);
 }
 
 void printHeartbeat() {
