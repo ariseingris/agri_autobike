@@ -6,18 +6,18 @@
 - **Phần cứng thực tế (đã xác nhận 2026-11-21):**
   - **MCU:** `ESP32-S3 DevKit (N16R8)` — 16 MB Flash, 8 MB Octal PSRAM, 2 cổng USB-C (`USB` Native CDC + `UART`/`COM` bridge).
   - **Driver:** Cầu H `L298N` (2 chốt jumper đen `ENA`/`ENB` cắm sẵn lên `+5V` nội bộ).
-  - **Động cơ & Encoder:** 02× `JGB37-545 DC 12V 200 RPM` (nhãn định mức: hộp số `30:1`, encoder Hall 2 kênh A/B; tính toán mặc định ở **PCNT 4×** `16 PPR × 4x × 30 = 1920 CPR`, lý thuyết qua L298N ở `12V` đạt `~165–180 RPM`; **lưu ý thực nghiệm hiện hành:** trên testbench mới chỉ đo được `380–720 Hz` ≈ `24–50 RPM` @ `960 CPR` 2x cũ, nên `src/config.h` đang đặt tạm `MOTOR_A_MAX_RPM = 36.0 / SP_A = 23.5`, `MOTOR_B_MAX_RPM = 31.0 / SP_B = 20.0` và cập nhật qua `m1`; cần đo áp thực vào L298N và hoàn tất `zero` → `caldone=N` để xác nhận `CPR`/tỉ số truyền thực).
-  - **Nguồn cấp:** Pin LiPo `1500 mAh` qua công tắc và mạch hạ áp Buck (chung `GND` giữa ESP32-S3, L298N và Buck).
+  - **Động cơ & Encoder:** 02× `JGB37-545 DC 12V 200 RPM` (encoder Hall 2 kênh A/B, giải mã **4× Gray-code Quadrature ISR** `IRAM_ATTR` với `INPUT_PULLUP`). **Thông số thực nghiệm đã xác nhận (2026-11-28):** `CPR_A = 1872.0 / DIR_A = -1`, `CPR_B = 1855.0 / DIR_B = -1` (quay tay 5 vòng `zero -> caldone=5`), `PWM_min = 45 / 38`, `PWM 166 (65%) ≈ 116.5 / 117.6 RPM`, `PWM 255 (100%) = 173.0 / 175.0 RPM` (`~5400 Hz`), `Kff_A = 1.45 / Kff_B = 1.43 PWM/RPM`, `SP_A = SP_B = 115.0 RPM`, `Kp = 0.70, Ki = 2.00, Kd = 0.00` (đã **PASS 100%** bù tải độc lập và đa dải `+115 / +60 / +140 / -100 / 0 RPM` với sai số tĩnh `±0.2 RPM`).
+  - **Nguồn cấp:** Pin LiPo `1500 mAh` cấp trực tiếp vào `L298N` + qua mạch hạ áp Buck `5V` vào `5VIN` của ESP32-S3 (chung `GND` giữa ESP32-S3, L298N và Buck).
 - **Tech Stack:** C++ (PlatformIO / Arduino framework, `platform = espressif32`, `board = esp32-s3-devkitm-1`), Dual-USB Serial (`115200` baud), trực quan hóa bằng **VS Code Teleplot** (`20 Hz`), Bash (`setup_serial.sh`) cấp quyền Serial trên Linux.
 - **Entry Points:**
-  - `src/main.cpp` — Entry point tối giản (~200 dòng): giữ trạng thái runtime toàn cục, `setup()` và vòng lặp điều khiển chính `loop()` (`20 Hz` xác định).
-  - `src/pid_common.h` — Định nghĩa `MotorChannel`, `EncoderSnapshot`, `ControlMode`, `WaveProfile` và các khai báo dùng chung giữa các module.
-  - `src/pid_a.h` / `src/pid_a.cpp` & `src/pid_b.h` / `src/pid_b.cpp` — Logic đo tốc độ M/T trên 4× PCNT + lọc 1 tầng EMA (`alpha = 0.35`, tùy chọn thay bằng Kalman `kf=1`), Deadzone mượt, Inverse/Affine Feedforward, Gain Scheduling liên tục, Back-Calculation Anti-Windup, Saturation Warning Monitor (`desat=1` không sửa `SP`), Auto-Tune SIMC, Safe-Halt mất xung (`encoderFaultHalted` @ `3.0 s`) và M3 Tracker tách riêng cho Motor A và Motor B.
-  - `src/motor_hw.h` / `src/motor_hw.cpp` — Tầng phần cứng: Dual-USB Serial (`Serial` + `Serial0`), bộ đếm phần cứng ESP32-S3 **PCNT 4× Quadrature** + bộ lọc glitch APB (`12.5 µs`) & atomic snapshot, GPIO scanner, PWM LEDC và dispatcher tối thiểu sang `pid_a`/`pid_b`.
-  - `src/nvs_storage.h` / `src/nvs_storage.cpp` — Lưu/nạp/xóa cấu hình NVS Flash (`Preferences`, schema `v4`, tự migrate `v2/v3`, lưu `actA/actB`, `tsMs`, `m4Per`).
-  - `src/test_modes.h` / `src/test_modes.cpp` — Toàn bộ state machine kiểm thử & hiệu chuẩn (`M1`, `SYSID`, `M2`, `M3`, `M4`, `SELF_TEST`, `DIAG`, `AUTOTEST`, `CALIBRATE`).
+  - `src/main.cpp` — Entry point tối giản (~160 dòng): giữ trạng thái runtime toàn cục, `setup()` và vòng lặp điều khiển chính `loop()` (`20 Hz` xác định, mặc định khởi động ở `MODE_PID`).
+  - `src/pid_common.h` — Định nghĩa `MotorChannel`, `EncoderSnapshot`, `ControlMode` (`STOP`, `OPEN_LOOP`, `CALIBRATE`, `SELF_TEST`, `PID`) và các khai báo dùng chung.
+  - `src/pid_a.h` / `src/pid_a.cpp` & `src/pid_b.h` / `src/pid_b.cpp` — Đo tốc độ 4× Quadrature + lọc 1 tầng EMA (`alpha = 0.35`), bộ điều khiển gọn nhẹ **PI + Feedforward + Back-Calculation Anti-Windup** (`Kp=0.70, Ki=2.00, Kd=0.00`, không có SYSID/Kalman/Safe-Halt 3s; bản full 7-module cũ được lưu dự phòng trên nhánh GitHub `backup-full-pid-20261128`).
+  - `src/motor_hw.h` / `src/motor_hw.cpp` — Tầng phần cứng: Dual-USB Serial (`Serial` + `Serial0` với TX buffer `4096`), bộ giải mã **4× Gray-code Quadrature ISR** (`IRAM_ATTR` + `DRAM_ATTR kQuadTable[16]`) & atomic snapshot, GPIO scanner tùy chọn, PWM LEDC `2 kHz`.
+  - `src/nvs_storage.h` / `src/nvs_storage.cpp` — Tạm tắt tự động lưu/nạp NVS để thông số RAM luôn khớp `config.h`; giữ lệnh `resetcfg` xóa NVS cũ.
+  - `src/test_modes.h` / `src/test_modes.cpp` — Chế độ `SELF_TEST` 10 bước (tự phát hiện đấu chéo `EncA <-> EncB`) và hiệu chuẩn quay tay `CALIBRATE` (`zero -> caldone=N`).
   - `src/cli_telemetry.h` / `src/cli_telemetry.cpp` — Bộ phân tích lệnh Serial CLI (`handleCommandLine`), nút `BOOT`, Heartbeat `500 ms`, `status`/`help` và xuất Teleplot `20 Hz`.
-  - `src/config.h` — Toàn bộ cấu hình pinout, PWM/timing, thông số động cơ/encoder và hệ số PID mặc định (hiện hành `MOTOR_A_MAX_RPM = 36.0 / SP_A = 23.5`, `MOTOR_B_MAX_RPM = 31.0 / SP_B = 20.0`).
+  - `src/config.h` — Toàn bộ cấu hình pinout, PWM/timing, thông số động cơ/encoder đã xác nhận (`CPR 1872/1855`, `DIR -1`, `MAX_RPM 173/175`, `SP 115.0`, `Kff 1.45/1.43`, `Kp 0.70, Ki 2.00, Kd 0.00`).
   - `setup_serial.sh` — Script Linux cấu hình `udev` rules và quyền đọc/ghi cổng `/dev/ttyACM*`, `/dev/ttyUSB*`.
 
 ## 2. Directory Structure

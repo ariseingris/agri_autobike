@@ -14,109 +14,46 @@
 #include "test_modes.h"
 
 // ============================================================================
-// 1. HEARTBEAT, STATUS, HELP & TELEPLOT STREAMING
+// 1. HEARTBEAT, STATUS, HELP & TELEPLOT STREAMING (0% FAKE DATA)
 // ============================================================================
-static void formatSideLoadStatus(const MotorChannel &m, char *outBuf, size_t cap) {
-  if (m.polarityFault) {
-    snprintf(outBuf, cap,
-             "[FAULT: ENCODER POLARITY REVERSED -> HALTED] (Send 'dirflip%c')",
-             (m.label[0] == 'A') ? 'a' : 'b');
-    return;
-  }
-  if (m.encoderFaultHalted) {
-    snprintf(outBuf, cap,
-             "[SAFE HALT: NO ENCODER PULSE -> PWM=0] (Fix wiring/stall, send 'm3')");
-    return;
-  }
-  if (m.encoderFault) {
-    snprintf(outBuf, cap,
-             "[FAULT: NO ENCODER PULSE / STALL] (PWM=%+.0f, d_enc=0)",
-             m.pwmCommand);
-    return;
-  }
-  if (!m.activeInTest) {
-    if (fabs(m.rpmFilt) >= 0.5 || m.encoderDelta != 0) {
-      snprintf(outBuf, cap,
-               "DISABLED (PWM=0 | Wheel moving RPM=%+.1f, hz=%.1f)",
-               m.rpmFilt, m.rawPulseHz);
-    } else {
-      snprintf(outBuf, cap, "DISABLED (Inactive in current test)");
-    }
-    return;
-  }
-  const double absPwm = fabs(m.pwmCommand);
-  const double pct = (absPwm / 255.0) * 100.0;
-  if (absPwm < 3.0) {
-    if (fabs(m.rpmFilt) >= 0.5 || m.encoderDelta != 0) {
-      snprintf(outBuf, cap, "COAST / HAND-TURN (PWM=0 | RPM=%+.1f, hz=%.1f)",
-               m.rpmFilt, m.rawPulseHz);
-    } else {
-      snprintf(outBuf, cap, "STOPPED (PWM=0)");
-    }
-    return;
-  }
-  if (controlMode == MODE_M1_SWEEP) {
-    snprintf(outBuf, cap, "M1 SWEEP (PWM=%+.0f | DZ=%d | Max=%.1f RPM)",
-             m.pwmCommand, m.detectedPwmMin, m.detectedRpmMax);
-    return;
-  }
-  if (controlMode == MODE_DIAG || controlMode == MODE_OPEN_LOOP) {
-    snprintf(outBuf, cap, "OPEN_LOOP (Fixed PWM=%+.0f / %.1f%% | hz=%.1f)",
-             m.pwmCommand, pct, m.rawPulseHz);
-    return;
-  }
-  if (isClosedLoopPidMode(controlMode)) {
-    const double err = m.setpointRpm - m.rpmFilt;
-    const double headroomPct = fmax(0.0, 100.0 - pct);
-    if (absPwm >= 250.0 && (fabs(err) > 0.25 || fabs(m.rpmFilt) < 0.5)) {
-      snprintf(outBuf, cap,
-               "[SATURATED PWM=255] RPM=%.1f < SP=%.1f (err=%+.1f)",
-               m.rpmFilt, m.setpointRpm, err);
-      return;
-    }
-    if (m.m3InLoad || err >= fmax(1.8, fabs(m.setpointRpm) * 0.12)) {
-      snprintf(outBuf, cap,
-               "[LOAD COMPENSATING] err=%+.1f RPM -> PWM=%+.0f (%.1f%% | headroom=%.1f%%)",
-               err, m.pwmCommand, pct, headroomPct);
-      return;
-    }
-    snprintf(outBuf, cap,
-             "PI TRACKING (PWM=%+.0f / %.1f%% | Headroom=+%.1f%%)",
-             m.pwmCommand, pct, headroomPct);
-    return;
-  }
-  snprintf(outBuf, cap, "RUNNING (PWM=%+.0f)", m.pwmCommand);
-}
-
 static void printSidePulseReport(MotorChannel &m, const EncoderSnapshot &snap,
                                  int lvlA, int lvlB, const char *in1Name,
                                  const char *in2Name, bool updateReportCounters) {
   const double pwm = m.pwmCommand;
   const double pct = (fabs(pwm) / 255.0) * 100.0;
   const char *dirStr = (pwm > 0.5) ? "FWD" : ((pwm < -0.5) ? "REV" : "STP");
-  const double rpmErr = m.setpointRpm - m.rpmFilt;
 
   const long d500 = snap.count - m.lastReportEncCount;
-  const unsigned long dRaw500 = snap.rawEdges - m.lastReportRawEdges;
+  const unsigned long dEdgA = snap.edgesA - m.lastReportEdgesA;
+  const unsigned long dEdgB = snap.edgesB - m.lastReportEdgesB;
   if (updateReportCounters) {
     m.lastReportEncCount = snap.count;
-    m.lastReportRawEdges = snap.rawEdges;
+    m.lastReportEdgesA = snap.edgesA;
+    m.lastReportEdgesB = snap.edgesB;
   }
 
-  char statusText[116];
-  formatSideLoadStatus(m, statusText, sizeof(statusText));
+  if (controlMode == MODE_PID) {
+    const double sp = m.activeInTest ? m.setpointRpm : 0.0;
+    dualPrintf(
+        "#   SIDE %s (GPIO%2d/%2d): SP=%+6.1f | RPM=%+6.1f (raw %+6.1f) "
+        "| PWM=%+4.0f/255 (%5.1f%% %s) [FF=%+4.0f P=%+4.0f I=%+4.0f] "
+        "| Hz=%6.1f | cnt=%7ld (d=%+5ld/0.5s)\n",
+        m.label, m.pinIn1, m.pinIn2, sp, m.rpmFilt, m.rpm,
+        pwm, pct, dirStr, m.pidFfTerm, m.pidPTerm, m.pidITerm,
+        m.loadPulseHzFilt, snap.count, d500);
+    return;
+  }
 
   dualPrintf(
       "#   SIDE %s (GPIO%2d/%2d): PWM=%+4.0f/255 (%5.1f%% %s) [%s=%3d,%s=%3d] "
-      "| PI[FF=%+4.0f P=%+4.0f I=%+4.0f D=%+3.0f] "
-      "| SP=%5.1f | RPM=%5.1f (err %+5.1f) | Hz=%6.1f "
-      "| Enc%s(%d,%d): cnt=%6ld (d=%+4ld/0.5s, rawEdg=%lu, lvl=%d/%d) "
-      "| %s\n",
+      "| RPM=%6.1f (raw %6.1f) | Hz=%6.1f "
+      "| Enc%s(%d,%d): cnt=%7ld (d=%+5ld/0.5s) | edg%d=%lu(+%lu) edg%d=%lu(+%lu) | lvl=%d/%d\n",
       m.label, m.pinIn1, m.pinIn2, pwm, pct, dirStr, in1Name, m.lastDutyIn1,
-      in2Name, m.lastDutyIn2, m.lastFF, m.lastP, m.lastI, m.lastD,
-      m.setpointRpm, m.rpmFilt, rpmErr, m.loadPulseHzFilt,
-      m.label, m.pinEncA, m.pinEncB,
-      snap.count, d500, dRaw500, lvlA, lvlB, statusText);
+      in2Name, m.lastDutyIn2, m.rpmFilt, m.rpm, m.loadPulseHzFilt,
+      m.label, m.pinEncA, m.pinEncB, snap.count, d500,
+      m.pinEncA, snap.edgesA, dEdgA,
+      m.pinEncB, snap.edgesB, dEdgB,
+      lvlA, lvlB);
 }
 
 void printHeartbeat(bool updateReportCounters) {
@@ -134,7 +71,7 @@ void printHeartbeat(bool updateReportCounters) {
   dualPrintf(
       "# -------------------- [t=%6.1fs | Ts=%lums (dt=%5.2fms) | MODE=%s | ACTIVE=%s %s] --------------------\n",
       millis() / 1000.0, static_cast<unsigned long>(sampleTimeMs),
-      lastPidDt * 1000.0, modeToString(controlMode), activeMotorsLabel(), subState);
+      lastLoopDt * 1000.0, modeToString(controlMode), activeMotorsLabel(), subState);
   printSidePulseReport(motorA, snapA, lvl4, lvl5, "IN1", "IN2", updateReportCounters);
   printSidePulseReport(motorB, snapB, lvl6, lvl7, "IN3", "IN4", updateReportCounters);
 
@@ -143,10 +80,10 @@ void printHeartbeat(bool updateReportCounters) {
     for (int i = 0; i < kScanPinCount; ++i) {
       if (scanToggleCount[i] >= 10) {
         if (!foundOtherPin) {
-          dualPrintf("#   [GPIO SCANNER] Phat hien xung Encoder tren chan khac: ");
+          dualPrintf("#   [GPIO SCANNER] Detected pulses on other GPIO: ");
           foundOtherPin = true;
         }
-        dualPrintf("GPIO%d(%lu xung) ", kScanPins[i], scanToggleCount[i]);
+        dualPrintf("GPIO%d(%lu) ", kScanPins[i], scanToggleCount[i]);
       }
     }
     if (foundOtherPin) {
@@ -158,127 +95,79 @@ void printHeartbeat(bool updateReportCounters) {
 void printStatus() {
   dualPrintln("# ==========================================================================");
   dualPrintf(
-      "# MODE: %s | ACTIVE: %s | Ts=%lu ms (dt=%.2f ms) | KF=%d(Q=%.2f,R=%.2f) | ALPHA=%.2f | HB=%d PLOT=%d CSV=%d\n"
-      "#   - Motor A: maxRpm=%.1f | recSp=%.1f | sp=%.1f | Kp=%.2f Ki=%.2f Kd=%.2f Kff=%.2f Dz=%d(St=%d)\n"
-      "#   - Motor B: maxRpm=%.1f | recSp=%.1f | sp=%.1f | Kp=%.2f Ki=%.2f Kd=%.2f Kff=%.2f Dz=%d(St=%d)\n",
+      "# MODE: %s | ACTIVE: %s | Ts=%lu ms (dt=%.2f ms) | ALPHA=%.2f | HB=%d PLOT=%d SCAN=%d\n"
+      "#   - Motor A: act=%d | SP=%+.1f RPM | Kp=%.2f Ki=%.2f Kd=%.2f Kff=%.2f | openPWM=%+.0f | CPR=%.1f DIR=%+d\n"
+      "#   - Motor B: act=%d | SP=%+.1f RPM | Kp=%.2f Ki=%.2f Kd=%.2f Kff=%.2f | openPWM=%+.0f | CPR=%.1f DIR=%+d\n",
       modeToString(controlMode), activeMotorsLabel(),
-      static_cast<unsigned long>(sampleTimeMs), lastPidDt * 1000.0,
-      kalmanEnabled ? 1 : 0, kalmanQ, kalmanR, lpfAlpha,
-      heartbeatEnabled ? 1 : 0, teleplotEnabled ? 1 : 0, csvLogEnabled ? 1 : 0,
-      motorA.maxRpm, motorA.recommendedSpRpm, motorA.setpointRpm,
-      motorA.kp, motorA.ki, motorA.kd, motorA.kff, motorA.deadzonePwm, motorA.detectedPwmMin,
-      motorB.maxRpm, motorB.recommendedSpRpm, motorB.setpointRpm,
-      motorB.kp, motorB.ki, motorB.kd, motorB.kff, motorB.deadzonePwm, motorB.detectedPwmMin);
-  dualPrintf("#   - DYN=%d DESAT=%d lambda=%.2f | Plant A: %s Kdc=%.4f tau=%.3f L=%.3f | Plant B: %s Kdc=%.4f tau=%.3f L=%.3f\n",
-             dynamicPidEnabled ? 1 : 0, desatEnabled ? 1 : 0, simcLambdaRatio,
-             motorA.plantValid ? "OK" : "n/a", motorA.plantKdc, motorA.plantTauSec, motorA.plantDeadTimeSec,
-             motorB.plantValid ? "OK" : "n/a", motorB.plantKdc, motorB.plantTauSec, motorB.plantDeadTimeSec);
+      static_cast<unsigned long>(sampleTimeMs), lastLoopDt * 1000.0,
+      lpfAlpha, heartbeatEnabled ? 1 : 0, teleplotEnabled ? 1 : 0, pinScannerEnabled ? 1 : 0,
+      motorA.activeInTest ? 1 : 0, motorA.setpointRpm, motorA.kp, motorA.ki, motorA.kd, motorA.kff,
+      motorA.openLoopPwm, motorA.countsPerRev, motorA.encoderDirectionSign,
+      motorB.activeInTest ? 1 : 0, motorB.setpointRpm, motorB.kp, motorB.ki, motorB.kd, motorB.kff,
+      motorB.openLoopPwm, motorB.countsPerRev, motorB.encoderDirectionSign);
   printHeartbeat(false);
   dualPrintln("# ==========================================================================");
 }
 
 void printHelp() {
-  dualPrintln("# ================ ESP32-S3 INDUSTRIAL PID TEST SUITE CLI ================");
-  dualPrintln("# [TEST MODES]");
-  dualPrintln("#   stop                 : Immediately stop both motors (MODE_STOP)");
-  dualPrintln("#   m1 (or m1=1500)      : Mode 1 - Open-Loop & Deadzone Sweep (0..255 step 10)");
-  dualPrintln("#   sysid                : Open-loop FOPDT G(s)=Kdc*e^(-Ls)/(tau*s+1) ID + SIMC auto Kp/Ki/Kd (keep wheel free)");
-  dualPrintln("#   dyn=1|0 / lambda=X / desat=1|0 : Dynamic gains+inverse FF / SIMC speed ratio / saturation warning monitor (never mutates SP)");
-  dualPrintln("#   m2 (or m2=0, m2=30)  : Mode 2 - No-Load Step Response (0/30% -> 65% RPM_max)");
-  dualPrintln("#   m3                   : Mode 3 - Load Disturbance Rejection (steady 65% RPM_max)");
-  dualPrintln("#   m4 / m4=ramp / m4=sine : Mode 4 - Ramp or Sine Tracking (35%..75% RPM_max)");
-  dualPrintln("#   diag / diag=255      : Raw Open-Loop Counter Diagnostic (diaga=X, diagb=X)");
-  dualPrintln("# [MOTOR SELECTION]");
-  dualPrintln("#   a / b / both         : Select active motor(s) for tests & tuning commands");
-  dualPrintln("# [RUNTIME TUNING]");
-  dualPrintln("#   sp=X (spa=X, spb=X)  : Set target RPM (targets active motor(s); sp=0 stops)");
-  dualPrintln("#   kp=X (kpa=X, kpb=X)  : Set proportional gain Kp");
-  dualPrintln("#   ki=X (kia=X, kib=X)  : Set integral gain Ki");
-  dualPrintln("#   kd=X (kda=X, kdb=X)  : Set derivative gain Kd (default 0.0 for PI)");
-  dualPrintln("#   ff=X (ffa=X, ffb=X)  : Set feedforward gain Kff");
-  dualPrintln("#   dz=X (dza=X, dzb=X)  : Set deadzone PWM (0..120)");
-  dualPrintln("#   maxrpm=X (maxrpma/b) : Set measured RPM_max & auto-update 65% SP + Kff");
-  dualPrintln("#   ts=X                 : Set sampling period Ts in ms (50..100 ms, default 50)");
-  dualPrintln("#   alpha=X              : Set single-stage EMA LPF alpha (0.05..1.0, default 0.35)");
-  dualPrintln("#   kf=1|0 / kfq=X / kfr=X : Optional 1D Kalman Filter (default OFF; replaces EMA when ON)");
-  dualPrintln("#   pwm=X / pct=X        : Direct open-loop PWM (-255..255) or % (-100..100%)");
-  dualPrintln("#   zero -> caldone=N    : Hand-turn CPR calibration | dirflip / cpr=X");
-  dualPrintln("#   resetcfg             : Clear NVS Flash config & restore config.h defaults");
-  dualPrintln("#   hb=1|0  plot=1|0  csv=1|0  status  help");
-  dualPrintln("# ========================================================================");
+  dualPrintln("# ============ ESP32-S3 CLEAN PI + FEEDFORWARD SPEED CLI ================");
+  dualPrintln("#   stop (or 0)          : Stop both motors immediately (PWM=0, encoders live)");
+  dualPrintln("#   pid (or m3)          : Run closed-loop PI+FF speed control (default SP=115 RPM)");
+  dualPrintln("#   sp=X (spa=X/spb=X)   : Set target speed in RPM (e.g. sp=115, sp=-80, sp=0 stops)");
+  dualPrintln("#   kp=X ki=X kd=X       : Live tune PI/PID gains (default Kp=0.70 Ki=2.00 Kd=0.00)");
+  dualPrintln("#   kff=X (kffa/kffb)    : Live tune Feedforward gain (default KffA=1.45 KffB=1.43)");
+  dualPrintln("#   run (or open)        : Switch to open-loop PWM (default PWM=166 / 65.1%)");
+  dualPrintln("#   pwm=X (pwma/pwmb)    : Direct open-loop PWM (-255..255) | pct=X (pcta/pctb)");
+  dualPrintln("#   a / b / both  | rev  : Select active motor(s) | Reverse current direction");
+  dualPrintln("#   selftest (or test)   : 10-step CH1/CH2 FWD-REV + auto Encoder swap check");
+  dualPrintln("#   zero -> caldone=N    : Zero counters, hand-turn N turns, compute CPR & DIR");
+  dualPrintln("#   cpr=X (cpra/cprb)    : Set Counts-Per-Revolution | dirflip (dirflipa/b)");
+  dualPrintln("#   hb=1|0  plot=1|0  ts=X  alpha=X  scan=1|0  resetcfg  status  help");
+  dualPrintln("# =======================================================================");
 }
 
 void streamTeleplot() {
-  const bool pidActive = isClosedLoopPidMode(controlMode);
-  const double spA = (pidActive && motorA.activeInTest) ? motorA.setpointRpm : 0.0;
-  const double spB = (pidActive && motorB.activeInTest) ? motorB.setpointRpm : 0.0;
-  const double errA = spA - motorA.rpmFilt;
-  const double errB = spB - motorB.rpmFilt;
-  const double pctA = (fabs(motorA.pwmCommand) / 255.0) * 100.0;
-  const double pctB = (fabs(motorB.pwmCommand) / 255.0) * 100.0;
-  const double boostA = motorA.lastP + motorA.lastI;
-  const double boostB = motorB.lastP + motorB.lastI;
+  const double pctA = (motorA.pwmCommand / 255.0) * 100.0;
+  const double pctB = (motorB.pwmCommand / 255.0) * 100.0;
+  const double spA = (controlMode == MODE_PID && motorA.activeInTest) ? motorA.setpointRpm : 0.0;
+  const double spB = (controlMode == MODE_PID && motorB.activeInTest) ? motorB.setpointRpm : 0.0;
+  const double boostA = (controlMode == MODE_PID && motorA.activeInTest) ? motorA.pidBoost : 0.0;
+  const double boostB = (controlMode == MODE_PID && motorB.activeInTest) ? motorB.pidBoost : 0.0;
 
   teleplotPrintf(
-      ">sp_a:%.2f\n>rpm_a:%.2f\n>pwm_a:%.0f\n>pct_a:%.1f\n>err_a:%.2f\n>pid_boost_a:%.1f\n>pulse_hz_a:%.1f\n>enc_a:%ld\n"
-      ">sp_b:%.2f\n>rpm_b:%.2f\n>pwm_b:%.0f\n>pct_b:%.1f\n>err_b:%.2f\n>pid_boost_b:%.1f\n>pulse_hz_b:%.1f\n>enc_b:%ld\n",
-      spA, motorA.rpmFilt, motorA.pwmCommand, pctA, errA, boostA,
+      ">sp_a:%.1f\n>rpm_a:%.2f\n>rpm_raw_a:%.2f\n>pwm_a:%.0f\n>pct_a:%.1f\n>pid_boost_a:%.1f\n>pulse_hz_a:%.1f\n>enc_a:%ld\n"
+      ">sp_b:%.1f\n>rpm_b:%.2f\n>rpm_raw_b:%.2f\n>pwm_b:%.0f\n>pct_b:%.1f\n>pid_boost_b:%.1f\n>pulse_hz_b:%.1f\n>enc_b:%ld\n",
+      spA, motorA.rpmFilt, motorA.rpm, motorA.pwmCommand, pctA, boostA,
       motorA.loadPulseHzFilt, motorA.lastEncoderCount,
-      spB, motorB.rpmFilt, motorB.pwmCommand, pctB, errB, boostB,
+      spB, motorB.rpmFilt, motorB.rpm, motorB.pwmCommand, pctB, boostB,
       motorB.loadPulseHzFilt, motorB.lastEncoderCount);
 }
 
 // ============================================================================
 // 2. MOTOR SELECTION & INTERACTIVE SERIAL CLI
 // ============================================================================
-static void enterManualSetpointMode(bool targetA, bool targetB) {
-  const bool wasPid = isClosedLoopPidMode(controlMode);
-  const bool m2Holding = (controlMode == MODE_M2_STEP && m2Phase >= 2);
-  if (controlMode == MODE_M3_LOAD || m2Holding) {
-    return;
-  }
-  if (controlMode == MODE_AUTOTEST) {
-    restoreAutoTestSelection();
-  }
-  if (!wasPid) {
-    if (!targetA) {
-      motorA.setpointRpm = 0.0;
-      resetPidAState();
-    }
-    if (!targetB) {
-      motorB.setpointRpm = 0.0;
-      resetPidBState();
-    }
-  }
-  controlMode = MODE_M3_LOAD;
-}
-
-static void disableMotorChannel(MotorChannel &m) {
-  resetMotorPidState(m);
-  m.openLoopPwm = 0.0;
-  setMotorOutput(m, 0.0);
-}
-
 void selectActiveMotors(bool enableA, bool enableB) {
-  autoTestSelSaved = false;
   motorA.activeInTest = enableA;
   motorB.activeInTest = enableB;
-  if (enableA && !isClosedLoopPidMode(controlMode) && !motorA.userManualSetpoint &&
-      fabs(motorA.setpointRpm) < 1.0) {
-    motorA.setpointRpm = motorA.recommendedSpRpm;
+  if (enableA && fabs(motorA.openLoopPwm) < 1.0) {
+    motorA.openLoopPwm = kInitialOpenLoopPwm;
   }
-  if (enableB && !isClosedLoopPidMode(controlMode) && !motorB.userManualSetpoint &&
-      fabs(motorB.setpointRpm) < 1.0) {
-    motorB.setpointRpm = motorB.recommendedSpRpm;
+  if (enableB && fabs(motorB.openLoopPwm) < 1.0) {
+    motorB.openLoopPwm = kInitialOpenLoopPwm;
   }
   if (!enableA) {
-    disableMotorChannel(motorA);
+    resetPidA();
+    setMotorOutput(motorA, 0.0);
+  } else if (controlMode == MODE_OPEN_LOOP) {
+    setMotorOutput(motorA, motorA.openLoopPwm);
   }
   if (!enableB) {
-    disableMotorChannel(motorB);
+    resetPidB();
+    setMotorOutput(motorB, 0.0);
+  } else if (controlMode == MODE_OPEN_LOOP) {
+    setMotorOutput(motorB, motorB.openLoopPwm);
   }
-  saveConfigToNvs();
-  dualPrintf("# [OK] Active Motor Selection = %s (saved to NVS Flash)\n", activeMotorsLabel());
+  dualPrintf("# [OK] Active Motor Selection = %s\n", activeMotorsLabel());
 }
 
 void handleCommandLine(String line) {
@@ -311,80 +200,101 @@ void handleCommandLine(String line) {
       printHelp();
     } else if (name == "status") {
       printStatus();
+    } else if (name == "stop" || name == "0") {
+      stopAllMotors(MODE_STOP);
+      dualPrintln("# [OK] Both motors stopped (PWM=0). Encoders remain live.");
+    } else if (name == "pid" || name == "m3") {
+      resetPidA();
+      resetPidB();
+      if (motorA.activeInTest && fabs(motorA.setpointRpm) < 0.5) {
+        motorA.setpointRpm = PID_SETPOINT_RPM_A;
+      }
+      if (motorB.activeInTest && fabs(motorB.setpointRpm) < 0.5) {
+        motorB.setpointRpm = PID_SETPOINT_RPM_B;
+      }
+      controlMode = MODE_PID;
+      dualPrintf("# [OK] Closed-loop PID (%s): SP_A=%+.1f, SP_B=%+.1f RPM\n",
+                 activeMotorsLabel(),
+                 motorA.activeInTest ? motorA.setpointRpm : 0.0,
+                 motorB.activeInTest ? motorB.setpointRpm : 0.0);
+    } else if (name == "run" || name == "start" || name == "open") {
+      resetPidA();
+      resetPidB();
+      if (fabs(motorA.openLoopPwm) < 1.0) { motorA.openLoopPwm = kInitialOpenLoopPwm; }
+      if (fabs(motorB.openLoopPwm) < 1.0) { motorB.openLoopPwm = kInitialOpenLoopPwm; }
+      controlMode = MODE_OPEN_LOOP;
+      setMotorOutput(motorA, motorA.activeInTest ? motorA.openLoopPwm : 0.0);
+      setMotorOutput(motorB, motorB.activeInTest ? motorB.openLoopPwm : 0.0);
+      dualPrintf("# [OK] Running OPEN_LOOP (%s): pwmA=%+.0f, pwmB=%+.0f\n",
+                 activeMotorsLabel(),
+                 motorA.activeInTest ? motorA.openLoopPwm : 0.0,
+                 motorB.activeInTest ? motorB.openLoopPwm : 0.0);
+    } else if (name == "rev") {
+      if (controlMode == MODE_PID) {
+        resetPidA();
+        resetPidB();
+        if (motorA.activeInTest) {
+          motorA.setpointRpm = (fabs(motorA.setpointRpm) < 0.5) ? -PID_SETPOINT_RPM_A : -motorA.setpointRpm;
+        }
+        if (motorB.activeInTest) {
+          motorB.setpointRpm = (fabs(motorB.setpointRpm) < 0.5) ? -PID_SETPOINT_RPM_B : -motorB.setpointRpm;
+        }
+        dualPrintf("# [OK] Reversed PID (%s): SP_A=%+.1f, SP_B=%+.1f RPM\n",
+                   activeMotorsLabel(),
+                   motorA.activeInTest ? motorA.setpointRpm : 0.0,
+                   motorB.activeInTest ? motorB.setpointRpm : 0.0);
+      } else {
+        if (motorA.activeInTest) {
+          motorA.openLoopPwm = (fabs(motorA.openLoopPwm) < 1.0) ? -kInitialOpenLoopPwm : -motorA.openLoopPwm;
+        }
+        if (motorB.activeInTest) {
+          motorB.openLoopPwm = (fabs(motorB.openLoopPwm) < 1.0) ? -kInitialOpenLoopPwm : -motorB.openLoopPwm;
+        }
+        controlMode = MODE_OPEN_LOOP;
+        setMotorOutput(motorA, motorA.activeInTest ? motorA.openLoopPwm : 0.0);
+        setMotorOutput(motorB, motorB.activeInTest ? motorB.openLoopPwm : 0.0);
+        dualPrintf("# [OK] Reversed OPEN_LOOP (%s): pwmA=%+.0f, pwmB=%+.0f\n",
+                   activeMotorsLabel(),
+                   motorA.activeInTest ? motorA.openLoopPwm : 0.0,
+                   motorB.activeInTest ? motorB.openLoopPwm : 0.0);
+      }
     } else if (name == "a") {
       selectActiveMotors(true, false);
     } else if (name == "b") {
       selectActiveMotors(false, true);
     } else if (name == "both" || name == "ab") {
       selectActiveMotors(true, true);
-    } else if (name == "m1") {
-      startMode1Sweep(M1_STEP_HOLD_MS);
-    } else if (name == "sysid") {
-      startSysId();
-    } else if (name == "m2") {
-      startMode2Step(0.0);
-    } else if (name == "m3" || name == "pid") {
-      startMode3Load();
-    } else if (name == "m4" || name == "ramp") {
-      startMode4Tracking(WAVE_TRAPEZOID_RAMP, m4PeriodMs);
-    } else if (name == "sine") {
-      startMode4Tracking(WAVE_SINE, m4PeriodMs);
     } else if (name == "selftest" || name == "test") {
       startSelfTest();
-    } else if (name == "diag") {
-      startOpenLoopDiag(motorA.activeInTest ? DIAG_DEFAULT_PWM : 0.0,
-                        motorB.activeInTest ? DIAG_DEFAULT_PWM : 0.0);
-    } else if (name == "stop") {
-      resetAllPidAndStop(MODE_STOP);
-      dualPrintln("# [OK] Both motors stopped (MODE_STOP).");
     } else if (name == "zero" || name == "cal" || name == "calstart") {
-      resetAllPidAndStop(MODE_CALIBRATE);
+      stopAllMotors(MODE_CALIBRATE);
       zeroEncoders(true, true);
       dualPrintln(
-          "# [CAL] Both encoders zeroed & motors stopped. Turn wheel A and/or B "
-          "forward N full turns, then send 'caldone=N' (or caldonea=N / caldoneb=N).");
+          "# [CAL] Encoders zeroed & motors stopped. Turn wheel A and/or B forward N turns, "
+          "then send 'caldone=N' (or caldonea=N / caldoneb=N).");
     } else if (name == "dirflip") {
       motorA.encoderDirectionSign = -motorA.encoderDirectionSign;
       motorB.encoderDirectionSign = -motorB.encoderDirectionSign;
-      motorA.rpm = motorA.rpmFilt = motorA.kfRpm = 0.0;
-      motorB.rpm = motorB.rpmFilt = motorB.kfRpm = 0.0;
-      motorA.kfInitialized = false;
-      motorB.kfInitialized = false;
-      resetPidAState();
-      resetPidBState();
-      saveConfigToNvs();
-      dualPrintf("# [OK] Flipped DIR_A=%+d, DIR_B=%+d (saved to NVS)\n",
+      motorA.rpm = motorA.rpmFilt = 0.0;
+      motorB.rpm = motorB.rpmFilt = 0.0;
+      dualPrintf("# [OK] Flipped DIR_A=%+d, DIR_B=%+d\n",
                  motorA.encoderDirectionSign, motorB.encoderDirectionSign);
     } else if (name == "dirflipa") {
       motorA.encoderDirectionSign = -motorA.encoderDirectionSign;
-      motorA.rpm = motorA.rpmFilt = motorA.kfRpm = 0.0;
-      motorA.kfInitialized = false;
-      resetPidAState();
-      saveConfigToNvs();
-      dualPrintf("# [OK] Flipped DIR_A -> %+d (saved to NVS)\n", motorA.encoderDirectionSign);
+      motorA.rpm = motorA.rpmFilt = 0.0;
+      dualPrintf("# [OK] Flipped DIR_A -> %+d\n", motorA.encoderDirectionSign);
     } else if (name == "dirflipb") {
       motorB.encoderDirectionSign = -motorB.encoderDirectionSign;
-      motorB.rpm = motorB.rpmFilt = motorB.kfRpm = 0.0;
-      motorB.kfInitialized = false;
-      resetPidBState();
-      saveConfigToNvs();
-      dualPrintf("# [OK] Flipped DIR_B -> %+d (saved to NVS)\n", motorB.encoderDirectionSign);
-    } else if (name == "autotest") {
-      startAutoTest(true, true);
-    } else if (name == "autotesta") {
-      startAutoTest(true, false);
-    } else if (name == "autotestb") {
-      startAutoTest(false, true);
+      motorB.rpm = motorB.rpmFilt = 0.0;
+      dualPrintf("# [OK] Flipped DIR_B -> %+d\n", motorB.encoderDirectionSign);
     } else if (name == "resetcfg" || name == "default") {
       clearNvsConfig();
     } else {
-      dualPrintf("# [WARN] Unknown command '%s'. Type 'help' for list.\n",
-                 line.c_str());
+      dualPrintf("# [WARN] Unknown command '%s'. Type 'help' for list.\n", line.c_str());
     }
     return;
   }
 
-  // String-valued key=value commands
   if (name == "motor" || name == "sel") {
     if (valLower == "a") {
       selectActiveMotors(true, false);
@@ -393,56 +303,7 @@ void handleCommandLine(String line) {
     } else if (valLower == "both" || valLower == "ab") {
       selectActiveMotors(true, true);
     } else {
-      dualPrintf("# [ERR] Use motor=a, motor=b, or motor=both\n");
-    }
-    return;
-  }
-
-  if (name == "m4") {
-    if (valLower == "sine" || valLower == "sin" || valLower == "1") {
-      startMode4Tracking(WAVE_SINE, m4PeriodMs);
-    } else {
-      startMode4Tracking(WAVE_TRAPEZOID_RAMP, m4PeriodMs);
-    }
-    return;
-  }
-
-  if (name == "mode") {
-    if (valLower == "stop") {
-      resetAllPidAndStop(MODE_STOP);
-      dualPrintln("# [OK] MODE_STOP");
-    } else if (valLower == "m1" || valLower == "sweep") {
-      startMode1Sweep(M1_STEP_HOLD_MS);
-    } else if (valLower == "sysid") {
-      startSysId();
-    } else if (valLower == "m2" || valLower == "step") {
-      startMode2Step(0.0);
-    } else if (valLower == "m3" || valLower == "pid" || valLower == "load") {
-      startMode3Load();
-    } else if (valLower == "m4" || valLower == "ramp") {
-      startMode4Tracking(WAVE_TRAPEZOID_RAMP, m4PeriodMs);
-    } else if (valLower == "sine") {
-      startMode4Tracking(WAVE_SINE, m4PeriodMs);
-    } else if (valLower == "cal") {
-      resetAllPidAndStop(MODE_CALIBRATE);
-      dualPrintln("# [OK] MODE_CALIBRATE");
-    } else if (valLower == "selftest" || valLower == "test") {
-      startSelfTest();
-    } else if (valLower == "diag") {
-      startOpenLoopDiag(motorA.activeInTest ? DIAG_DEFAULT_PWM : 0.0,
-                        motorB.activeInTest ? DIAG_DEFAULT_PWM : 0.0);
-    } else if (valLower == "pwm" || valLower == "open") {
-      resetPidAState();
-      resetPidBState();
-      controlMode = MODE_OPEN_LOOP;
-      const double outA = motorA.activeInTest ? motorA.openLoopPwm : 0.0;
-      const double outB = motorB.activeInTest ? motorB.openLoopPwm : 0.0;
-      setMotorOutput(motorA, outA);
-      setMotorOutput(motorB, outB);
-      dualPrintf("# [OK] MODE_OPEN_LOOP (Active=%s, pwmA=%.0f, pwmB=%.0f)\n",
-                 activeMotorsLabel(), outA, outB);
-    } else {
-      dualPrintf("# [ERR] Unknown mode '%s'\n", valStr.c_str());
+      dualPrintln("# [ERR] Use motor=a, motor=b, or motor=both");
     }
     return;
   }
@@ -454,370 +315,187 @@ void handleCommandLine(String line) {
     return;
   }
 
-  bool shouldSaveNvs = false;
-
-  if (name == "m1") {
-    startMode1Sweep(static_cast<uint32_t>(constrain(value, 500.0, 5000.0)));
-  } else if (name == "m2") {
-    const double ratio = (value >= 1.0) ? (value / 100.0) : value;
-    startMode2Step(ratio);
-  } else if (name == "m4period" && value >= 1.0) {
-    m4PeriodMs = static_cast<uint32_t>(constrain(value * 1000.0, 2000.0, 20000.0));
-    shouldSaveNvs = true;
-    dualPrintf("# [OK] Mode 4 wave period = %.1f s\n", m4PeriodMs / 1000.0);
+  if (name == "sp") {
+    const double spA = constrain(value, -motorA.maxRpm, motorA.maxRpm);
+    const double spB = constrain(value, -motorB.maxRpm, motorB.maxRpm);
+    if (motorA.activeInTest) {
+      if (fabs(spA - motorA.setpointRpm) > 15.0 || fabs(spA) < 0.5) { resetPidA(); }
+      motorA.setpointRpm = spA;
+    }
+    if (motorB.activeInTest) {
+      if (fabs(spB - motorB.setpointRpm) > 15.0 || fabs(spB) < 0.5) { resetPidB(); }
+      motorB.setpointRpm = spB;
+    }
+    if (fabs(value) < 0.5) {
+      stopAllMotors(MODE_STOP);
+      dualPrintln("# [OK] SP = 0 -> Motors stopped (MODE_STOP).");
+    } else {
+      controlMode = MODE_PID;
+      dualPrintf("# [OK] PID SP (%s) = %+.1f RPM\n", activeMotorsLabel(), value);
+    }
+  } else if (name == "spa") {
+    const double spA = constrain(value, -motorA.maxRpm, motorA.maxRpm);
+    motorA.activeInTest = true;
+    if (fabs(spA - motorA.setpointRpm) > 15.0 || fabs(spA) < 0.5) { resetPidA(); }
+    motorA.setpointRpm = spA;
+    controlMode = MODE_PID;
+    dualPrintf("# [OK] PID SP_A = %+.1f RPM\n", motorA.setpointRpm);
+  } else if (name == "spb") {
+    const double spB = constrain(value, -motorB.maxRpm, motorB.maxRpm);
+    motorB.activeInTest = true;
+    if (fabs(spB - motorB.setpointRpm) > 15.0 || fabs(spB) < 0.5) { resetPidB(); }
+    motorB.setpointRpm = spB;
+    controlMode = MODE_PID;
+    dualPrintf("# [OK] PID SP_B = %+.1f RPM\n", motorB.setpointRpm);
+  } else if (name == "kp" && value >= 0.0) {
+    if (motorA.activeInTest) { motorA.kp = value; }
+    if (motorB.activeInTest) { motorB.kp = value; }
+    dualPrintf("# [OK] Kp (%s) = %.3f\n", activeMotorsLabel(), value);
+  } else if (name == "ki" && value >= 0.0) {
+    if (motorA.activeInTest) { motorA.ki = value; }
+    if (motorB.activeInTest) { motorB.ki = value; }
+    dualPrintf("# [OK] Ki (%s) = %.3f\n", activeMotorsLabel(), value);
+  } else if (name == "kd" && value >= 0.0) {
+    if (motorA.activeInTest) { motorA.kd = value; }
+    if (motorB.activeInTest) { motorB.kd = value; }
+    dualPrintf("# [OK] Kd (%s) = %.3f\n", activeMotorsLabel(), value);
+  } else if (name == "kff" && value >= 0.0) {
+    if (motorA.activeInTest) { motorA.kff = value; }
+    if (motorB.activeInTest) { motorB.kff = value; }
+    dualPrintf("# [OK] Kff (%s) = %.3f\n", activeMotorsLabel(), value);
+  } else if (name == "kffa" && value >= 0.0) {
+    motorA.kff = value;
+    dualPrintf("# [OK] Kff_A = %.3f\n", value);
+  } else if (name == "kffb" && value >= 0.0) {
+    motorB.kff = value;
+    dualPrintf("# [OK] Kff_B = %.3f\n", value);
+  } else if (name == "pwm" || name == "diag") {
+    resetPidA();
+    resetPidB();
+    const double p = constrain(value, static_cast<double>(PID_PWM_MIN),
+                               static_cast<double>(PID_PWM_MAX));
+    controlMode = (fabs(p) < 0.5) ? MODE_STOP : MODE_OPEN_LOOP;
+    if (motorA.activeInTest) { motorA.openLoopPwm = p; }
+    if (motorB.activeInTest) { motorB.openLoopPwm = p; }
+    setMotorOutput(motorA, motorA.activeInTest ? p : 0.0);
+    setMotorOutput(motorB, motorB.activeInTest ? p : 0.0);
+    dualPrintf("# [OK] OPEN_LOOP PWM (%s) = %+.0f (%.1f%%)\n",
+               activeMotorsLabel(), p, (fabs(p) / 255.0) * 100.0);
+  } else if (name == "pwma" || name == "diaga") {
+    motorA.activeInTest = true;
+    motorB.activeInTest = false;
+    motorA.openLoopPwm = constrain(value, static_cast<double>(PID_PWM_MIN),
+                                   static_cast<double>(PID_PWM_MAX));
+    controlMode = (fabs(motorA.openLoopPwm) < 0.5) ? MODE_STOP : MODE_OPEN_LOOP;
+    setMotorOutput(motorB, 0.0);
+    setMotorOutput(motorA, motorA.openLoopPwm);
+    dualPrintf("# [OK] OPEN_LOOP pwmA = %+.0f (Side B = OFF)\n", motorA.openLoopPwm);
+  } else if (name == "pwmb" || name == "diagb") {
+    motorB.activeInTest = true;
+    motorA.activeInTest = false;
+    motorB.openLoopPwm = constrain(value, static_cast<double>(PID_PWM_MIN),
+                                   static_cast<double>(PID_PWM_MAX));
+    controlMode = (fabs(motorB.openLoopPwm) < 0.5) ? MODE_STOP : MODE_OPEN_LOOP;
+    setMotorOutput(motorA, 0.0);
+    setMotorOutput(motorB, motorB.openLoopPwm);
+    dualPrintf("# [OK] OPEN_LOOP pwmB = %+.0f (Side A = OFF)\n", motorB.openLoopPwm);
+  } else if (name == "pct") {
+    const double pct = constrain(value, -100.0, 100.0);
+    const double p = static_cast<double>(lround((pct / 100.0) * 255.0));
+    controlMode = (fabs(p) < 0.5) ? MODE_STOP : MODE_OPEN_LOOP;
+    if (motorA.activeInTest) { motorA.openLoopPwm = p; }
+    if (motorB.activeInTest) { motorB.openLoopPwm = p; }
+    setMotorOutput(motorA, motorA.activeInTest ? p : 0.0);
+    setMotorOutput(motorB, motorB.activeInTest ? p : 0.0);
+    dualPrintf("# [OK] OPEN_LOOP Power (%s) = %+.1f%% (PWM=%+.0f)\n",
+               activeMotorsLabel(), (p / 255.0) * 100.0, p);
+  } else if (name == "pcta") {
+    const double p = static_cast<double>(lround((constrain(value, -100.0, 100.0) / 100.0) * 255.0));
+    motorA.activeInTest = true;
+    motorB.activeInTest = false;
+    motorA.openLoopPwm = p;
+    controlMode = (fabs(p) < 0.5) ? MODE_STOP : MODE_OPEN_LOOP;
+    setMotorOutput(motorB, 0.0);
+    setMotorOutput(motorA, p);
+    dualPrintf("# [OK] OPEN_LOOP Side A = %+.1f%% (PWM=%+.0f, Side B = OFF)\n",
+               (p / 255.0) * 100.0, p);
+  } else if (name == "pctb") {
+    const double p = static_cast<double>(lround((constrain(value, -100.0, 100.0) / 100.0) * 255.0));
+    motorB.activeInTest = true;
+    motorA.activeInTest = false;
+    motorB.openLoopPwm = p;
+    controlMode = (fabs(p) < 0.5) ? MODE_STOP : MODE_OPEN_LOOP;
+    setMotorOutput(motorA, 0.0);
+    setMotorOutput(motorB, p);
+    dualPrintf("# [OK] OPEN_LOOP Side B = %+.1f%% (PWM=%+.0f, Side A = OFF)\n",
+               (p / 255.0) * 100.0, p);
+  } else if (name == "cpr" && value > 0.0) {
+    if (motorA.activeInTest) { motorA.countsPerRev = value; }
+    if (motorB.activeInTest) { motorB.countsPerRev = value; }
+    dualPrintf("# [OK] CPR (%s) -> CPR_A=%.1f, CPR_B=%.1f\n",
+               activeMotorsLabel(), motorA.countsPerRev, motorB.countsPerRev);
+  } else if (name == "cpra" && value > 0.0) {
+    motorA.countsPerRev = value;
+    dualPrintf("# [OK] CPR_A = %.2f\n", value);
+  } else if (name == "cprb" && value > 0.0) {
+    motorB.countsPerRev = value;
+    dualPrintf("# [OK] CPR_B = %.2f\n", value);
+  } else if (name == "ppr" && value > 0.0) {
+    encoderPpr = value;
+    const double cpr = encoderPpr * ENCODER_DECODE_FACTOR * encoderGearRatio;
+    if (motorA.activeInTest) { motorA.countsPerRev = cpr; }
+    if (motorB.activeInTest) { motorB.countsPerRev = cpr; }
+    dualPrintf("# [OK] PPR=%.2f -> CPR_A=%.1f, CPR_B=%.1f\n",
+               encoderPpr, motorA.countsPerRev, motorB.countsPerRev);
+  } else if (name == "gear" && value > 0.0) {
+    encoderGearRatio = value;
+    const double cpr = encoderPpr * ENCODER_DECODE_FACTOR * encoderGearRatio;
+    if (motorA.activeInTest) { motorA.countsPerRev = cpr; }
+    if (motorB.activeInTest) { motorB.countsPerRev = cpr; }
+    dualPrintf("# [OK] GearRatio=%.2f -> CPR_A=%.1f, CPR_B=%.1f\n",
+               encoderGearRatio, motorA.countsPerRev, motorB.countsPerRev);
+  } else if (name == "dir") {
+    const int d = (value >= 0.0) ? 1 : -1;
+    if (motorA.activeInTest) { motorA.encoderDirectionSign = d; }
+    if (motorB.activeInTest) { motorB.encoderDirectionSign = d; }
+    dualPrintf("# [OK] DIR (%s) = %+d\n", activeMotorsLabel(), d);
+  } else if (name == "dira") {
+    motorA.encoderDirectionSign = (value >= 0.0) ? 1 : -1;
+    dualPrintf("# [OK] DIR_A = %+d\n", motorA.encoderDirectionSign);
+  } else if (name == "dirb") {
+    motorB.encoderDirectionSign = (value >= 0.0) ? 1 : -1;
+    dualPrintf("# [OK] DIR_B = %+d\n", motorB.encoderDirectionSign);
+  } else if ((name == "caldone" || name == "caldonea" || name == "caldoneb") && value > 0.0) {
+    if (name == "caldone" || name == "caldonea") {
+      calibrateMotorFromCounts(motorA, readEncoderCountA(), value);
+    }
+    if (name == "caldone" || name == "caldoneb") {
+      calibrateMotorFromCounts(motorB, readEncoderCountB(), value);
+    }
   } else if (name == "ts") {
     sampleTimeMs = static_cast<uint32_t>(
         constrain(lround(value), static_cast<long>(MIN_SAMPLE_TIME_MS),
                   static_cast<long>(MAX_SAMPLE_TIME_MS)));
     sampleTimeUs = sampleTimeMs * 1000UL;
     telemetryIntervalUs = (sampleTimeUs >= 40000UL) ? sampleTimeUs : 40000UL;
-    shouldSaveNvs = true;
-    dualPrintf("# [OK] Sampling period Ts = %lu ms (%.1f Hz control loop)\n",
-               static_cast<unsigned long>(sampleTimeMs), 1000.0 / sampleTimeMs);
-  } else if (name == "maxrpm" && value > 1.0) {
-    if (motorA.activeInTest) { updateMaxRpmA(value); }
-    if (motorB.activeInTest) { updateMaxRpmB(value); }
-  } else if (name == "maxrpma" && value > 1.0) {
-    updateMaxRpmA(value);
-  } else if (name == "maxrpmb" && value > 1.0) {
-    updateMaxRpmB(value);
-  } else if (name == "diag") {
-    startOpenLoopDiag(motorA.activeInTest ? value : 0.0,
-                      motorB.activeInTest ? value : 0.0);
-  } else if (name == "diaga") {
-    autoTestSelSaved = false;
-    motorA.activeInTest = true;
-    motorB.activeInTest = false;
-    disableMotorChannel(motorB);
-    startOpenLoopDiag(value, 0.0);
-  } else if (name == "diagb") {
-    autoTestSelSaved = false;
-    motorB.activeInTest = true;
-    motorA.activeInTest = false;
-    disableMotorChannel(motorA);
-    startOpenLoopDiag(0.0, value);
-  } else if (name == "pct") {
-    if (motorA.activeInTest) { applyPctToMotorA(value); }
-    if (motorB.activeInTest) { applyPctToMotorB(value); }
-    const double actualPwm = motorA.activeInTest ? motorA.openLoopPwm : motorB.openLoopPwm;
-    const double actualPct = (actualPwm / 255.0) * 100.0;
-    dualPrintf("# [OK] Open-Loop Power (%s) = %.1f%% (PWM = %.0f/255, MODE=%s)\n",
-               activeMotorsLabel(), actualPct, actualPwm,
-               modeToString(controlMode));
-  } else if (name == "pcta") {
-    autoTestSelSaved = false;
-    motorA.activeInTest = true;
-    motorB.activeInTest = false;
-    disableMotorChannel(motorB);
-    applyPctToMotorA(value);
-    dualPrintf("# [OK] Open-Loop Power Side A = %.1f%% (PWM = %.0f/255, B=OFF, MODE=%s)\n",
-               (motorA.openLoopPwm / 255.0) * 100.0, motorA.openLoopPwm,
-               modeToString(controlMode));
-  } else if (name == "pctb") {
-    autoTestSelSaved = false;
-    motorB.activeInTest = true;
-    motorA.activeInTest = false;
-    disableMotorChannel(motorA);
-    applyPctToMotorB(value);
-    dualPrintf("# [OK] Open-Loop Power Side B = %.1f%% (PWM = %.0f/255, A=OFF, MODE=%s)\n",
-               (motorB.openLoopPwm / 255.0) * 100.0, motorB.openLoopPwm,
-               modeToString(controlMode));
-  } else if (name == "kp" && value >= 0.0) {
-    if (motorA.activeInTest) { motorA.kp = value; }
-    if (motorB.activeInTest) { motorB.kp = value; }
-    shouldSaveNvs = true;
-    dualPrintf("# [OK] kp (%s) = %.4f (kpA=%.3f, kpB=%.3f)\n",
-               activeMotorsLabel(), value, motorA.kp, motorB.kp);
-  } else if (name == "kpa" && value >= 0.0) {
-    motorA.kp = value;
-    shouldSaveNvs = true;
-    dualPrintf("# [OK] kpA = %.4f\n", value);
-  } else if (name == "kpb" && value >= 0.0) {
-    motorB.kp = value;
-    shouldSaveNvs = true;
-    dualPrintf("# [OK] kpB = %.4f\n", value);
-  } else if (name == "ki" && value >= 0.0) {
-    if (motorA.activeInTest) { motorA.ki = value; }
-    if (motorB.activeInTest) { motorB.ki = value; }
-    shouldSaveNvs = true;
-    dualPrintf("# [OK] ki (%s) = %.4f (kiA=%.3f, kiB=%.3f)\n",
-               activeMotorsLabel(), value, motorA.ki, motorB.ki);
-  } else if (name == "kia" && value >= 0.0) {
-    motorA.ki = value;
-    shouldSaveNvs = true;
-    dualPrintf("# [OK] kiA = %.4f\n", value);
-  } else if (name == "kib" && value >= 0.0) {
-    motorB.ki = value;
-    shouldSaveNvs = true;
-    dualPrintf("# [OK] kiB = %.4f\n", value);
-  } else if (name == "kd" && value >= 0.0) {
-    if (motorA.activeInTest) { motorA.kd = value; }
-    if (motorB.activeInTest) { motorB.kd = value; }
-    shouldSaveNvs = true;
-    dualPrintf("# [OK] kd (%s) = %.4f (kdA=%.3f, kdB=%.3f)\n",
-               activeMotorsLabel(), value, motorA.kd, motorB.kd);
-  } else if (name == "kda" && value >= 0.0) {
-    motorA.kd = value;
-    shouldSaveNvs = true;
-    dualPrintf("# [OK] kdA = %.4f\n", value);
-  } else if (name == "kdb" && value >= 0.0) {
-    motorB.kd = value;
-    shouldSaveNvs = true;
-    dualPrintf("# [OK] kdB = %.4f\n", value);
-  } else if (name == "ff" || name == "kff") {
-    if (motorA.activeInTest) {
-      motorA.kff = fmax(0.0, value);
-      motorA.plantValid = false;
-    }
-    if (motorB.activeInTest) {
-      motorB.kff = fmax(0.0, value);
-      motorB.plantValid = false;
-    }
-    shouldSaveNvs = true;
-    dualPrintf("# [OK] kff (%s) = %.4f (kffA=%.3f, kffB=%.3f)\n",
-               activeMotorsLabel(), value, motorA.kff, motorB.kff);
-  } else if (name == "ffa") {
-    motorA.kff = fmax(0.0, value);
-    motorA.plantValid = false;
-    shouldSaveNvs = true;
-    dualPrintf("# [OK] kffA = %.4f\n", motorA.kff);
-  } else if (name == "ffb") {
-    motorB.kff = fmax(0.0, value);
-    motorB.plantValid = false;
-    shouldSaveNvs = true;
-    dualPrintf("# [OK] kffB = %.4f\n", motorB.kff);
-  } else if (name == "dz") {
-    const int dz = constrain(static_cast<int>(lround(value)), 0, 120);
-    if (motorA.activeInTest) { motorA.deadzonePwm = dz; }
-    if (motorB.activeInTest) { motorB.deadzonePwm = dz; }
-    shouldSaveNvs = true;
-    dualPrintf("# [OK] deadzonePwm (%s) = %d\n", activeMotorsLabel(), dz);
-  } else if (name == "dza") {
-    motorA.deadzonePwm = constrain(static_cast<int>(lround(value)), 0, 120);
-    shouldSaveNvs = true;
-    dualPrintf("# [OK] deadzonePwmA = %d\n", motorA.deadzonePwm);
-  } else if (name == "dzb") {
-    motorB.deadzonePwm = constrain(static_cast<int>(lround(value)), 0, 120);
-    shouldSaveNvs = true;
-    dualPrintf("# [OK] deadzonePwmB = %d\n", motorB.deadzonePwm);
+    dualPrintf("# [OK] Sampling period Ts = %lu ms\n", static_cast<unsigned long>(sampleTimeMs));
   } else if (name == "alpha") {
     lpfAlpha = constrain(value, 0.05, 1.0);
-    shouldSaveNvs = true;
     dualPrintf("# [OK] EMA LPF alpha = %.2f\n", lpfAlpha);
-  } else if (name == "kf") {
-    kalmanEnabled = (value != 0.0);
-    motorA.kfInitialized = false;
-    motorB.kfInitialized = false;
-    shouldSaveNvs = true;
-    dualPrintf("# [OK] 1D Velocity Kalman Filter = %s (Q=%.3f, R=%.3f)\n",
-               kalmanEnabled ? "ON" : "OFF", kalmanQ, kalmanR);
-  } else if (name == "dyn") {
-    dynamicPidEnabled = (value != 0.0);
-    motorA.integral = 0.0;
-    motorB.integral = 0.0;
-    shouldSaveNvs = true;
-    dualPrintf("# [OK] Dynamic PID + inverse G(s) FF = %s\n", dynamicPidEnabled ? "ON" : "OFF");
-  } else if (name == "desat") {
-    desatEnabled = (value != 0.0);
-    shouldSaveNvs = true;
-    dualPrintf("# [OK] Saturation Warning Monitor = %s\n", desatEnabled ? "ON" : "OFF");
-  } else if (name == "lambda") {
-    simcLambdaRatio = constrain(value, 0.4, 2.0);
-    dualPrintf("# [OK] SIMC lambda ratio = %.2f\n", simcLambdaRatio);
-    if (motorA.activeInTest) { applySimcTuningA(); }
-    if (motorB.activeInTest) { applySimcTuningB(); }
-    shouldSaveNvs = true;
-  } else if (name == "kfq" && value > 0.0) {
-    kalmanQ = constrain(value, 0.001, 50.0);
-    shouldSaveNvs = true;
-    dualPrintf("# [OK] Kalman Process Noise Q = %.3f\n", kalmanQ);
-  } else if (name == "kfr" && value > 0.0) {
-    kalmanR = constrain(value, 0.01, 100.0);
-    shouldSaveNvs = true;
-    dualPrintf("# [OK] Kalman Measurement Noise R = %.3f\n", kalmanR);
-  } else if (name == "sp") {
-    enterManualSetpointMode(motorA.activeInTest, motorB.activeInTest);
-    if (motorA.activeInTest) { applySetpointToMotorA(value); }
-    if (motorB.activeInTest) { applySetpointToMotorB(value); }
-    shouldSaveNvs = true;
-    dualPrintf("# [OK] setpointRpm (%s) -> spA=%.2f, spB=%.2f RPM (MODE=%s)\n",
-               activeMotorsLabel(), motorA.setpointRpm, motorB.setpointRpm,
-               modeToString(controlMode));
-  } else if (name == "spa") {
-    motorA.activeInTest = true;
-    enterManualSetpointMode(true, false);
-    applySetpointToMotorA(value);
-    shouldSaveNvs = true;
-    dualPrintf("# [OK] setpointRpmA = %.2f RPM (spB=%.2f)\n",
-               motorA.setpointRpm, motorB.setpointRpm);
-  } else if (name == "spb") {
-    motorB.activeInTest = true;
-    enterManualSetpointMode(false, true);
-    applySetpointToMotorB(value);
-    shouldSaveNvs = true;
-    dualPrintf("# [OK] setpointRpmB = %.2f RPM (spA=%.2f)\n",
-               motorB.setpointRpm, motorA.setpointRpm);
-  } else if (name == "pwm") {
-    const double p = constrain(value, static_cast<double>(PID_PWM_MIN),
-                               static_cast<double>(PID_PWM_MAX));
-    resetPidAState();
-    resetPidBState();
-    controlMode = MODE_OPEN_LOOP;
-    motorA.openLoopPwm = motorA.activeInTest ? p : 0.0;
-    motorB.openLoopPwm = motorB.activeInTest ? p : 0.0;
-    setMotorOutput(motorA, motorA.openLoopPwm);
-    setMotorOutput(motorB, motorB.openLoopPwm);
-    dualPrintf("# [OK] MODE_OPEN_LOOP pwm (%s) = %.0f (%.1f%%)\n",
-               activeMotorsLabel(), p, (fabs(p) / 255.0) * 100.0);
-  } else if (name == "pwma") {
-    autoTestSelSaved = false;
-    motorA.activeInTest = true;
-    motorB.activeInTest = false;
-    disableMotorChannel(motorB);
-    motorA.openLoopPwm = constrain(value, static_cast<double>(PID_PWM_MIN),
-                                   static_cast<double>(PID_PWM_MAX));
-    resetPidAState();
-    controlMode = MODE_OPEN_LOOP;
-    setMotorOutput(motorA, motorA.openLoopPwm);
-    dualPrintf("# [OK] MODE_OPEN_LOOP pwmA = %.0f (pwmB = 0, B=OFF)\n",
-               motorA.openLoopPwm);
-  } else if (name == "pwmb") {
-    autoTestSelSaved = false;
-    motorB.activeInTest = true;
-    motorA.activeInTest = false;
-    disableMotorChannel(motorA);
-    motorB.openLoopPwm = constrain(value, static_cast<double>(PID_PWM_MIN),
-                                   static_cast<double>(PID_PWM_MAX));
-    resetPidBState();
-    controlMode = MODE_OPEN_LOOP;
-    setMotorOutput(motorB, motorB.openLoopPwm);
-    dualPrintf("# [OK] MODE_OPEN_LOOP pwmB = %.0f (pwmA = 0, A=OFF)\n",
-               motorB.openLoopPwm);
-  } else if (name == "cpr" && value > 0.0) {
-    if (motorA.activeInTest) {
-      motorA.countsPerRev = value;
-      motorA.plantValid = false;
-    }
-    if (motorB.activeInTest) {
-      motorB.countsPerRev = value;
-      motorB.plantValid = false;
-    }
-    shouldSaveNvs = true;
-    dualPrintf("# [OK] CPR (%s) = %.2f (CPR_A=%.1f, CPR_B=%.1f)\n",
-               activeMotorsLabel(), value, motorA.countsPerRev, motorB.countsPerRev);
-  } else if (name == "cpra" && value > 0.0) {
-    motorA.countsPerRev = value;
-    motorA.plantValid = false;
-    shouldSaveNvs = true;
-    dualPrintf("# [OK] CPR_A = %.2f\n", value);
-  } else if (name == "cprb" && value > 0.0) {
-    motorB.countsPerRev = value;
-    motorB.plantValid = false;
-    shouldSaveNvs = true;
-    dualPrintf("# [OK] CPR_B = %.2f\n", value);
-  } else if (name == "ppr" && value > 0.0) {
-    encoderPpr = value;
-    if (encoderGearRatio > 0.0) {
-      const double cpr = encoderPpr * ENCODER_DECODE_FACTOR * encoderGearRatio;
-      if (motorA.activeInTest) {
-        motorA.countsPerRev = cpr;
-        motorA.plantValid = false;
-      }
-      if (motorB.activeInTest) {
-        motorB.countsPerRev = cpr;
-        motorB.plantValid = false;
-      }
-    }
-    shouldSaveNvs = true;
-    dualPrintf("# [OK] encoderPpr (%s) = %.2f (CPR_A=%.2f, CPR_B=%.2f)\n",
-               activeMotorsLabel(), encoderPpr, motorA.countsPerRev, motorB.countsPerRev);
-  } else if (name == "gear" && value > 0.0) {
-    encoderGearRatio = value;
-    if (encoderPpr > 0.0) {
-      const double cpr = encoderPpr * ENCODER_DECODE_FACTOR * encoderGearRatio;
-      if (motorA.activeInTest) {
-        motorA.countsPerRev = cpr;
-        motorA.plantValid = false;
-      }
-      if (motorB.activeInTest) {
-        motorB.countsPerRev = cpr;
-        motorB.plantValid = false;
-      }
-    }
-    shouldSaveNvs = true;
-    dualPrintf("# [OK] encoderGearRatio (%s) = %.2f (CPR_A=%.2f, CPR_B=%.2f)\n",
-               activeMotorsLabel(), encoderGearRatio, motorA.countsPerRev, motorB.countsPerRev);
-  } else if (name == "dir") {
-    const int d = (value >= 0.0) ? 1 : -1;
-    if (motorA.activeInTest) {
-      motorA.encoderDirectionSign = d;
-      motorA.rpm = motorA.rpmFilt = motorA.kfRpm = 0.0;
-      motorA.kfInitialized = false;
-      resetPidAState();
-    }
-    if (motorB.activeInTest) {
-      motorB.encoderDirectionSign = d;
-      motorB.rpm = motorB.rpmFilt = motorB.kfRpm = 0.0;
-      motorB.kfInitialized = false;
-      resetPidBState();
-    }
-    shouldSaveNvs = true;
-    dualPrintf("# [OK] DIR (%s) = %+d\n", activeMotorsLabel(), d);
-  } else if (name == "dira") {
-    motorA.encoderDirectionSign = (value >= 0.0) ? 1 : -1;
-    motorA.rpm = motorA.rpmFilt = motorA.kfRpm = 0.0;
-    motorA.kfInitialized = false;
-    resetPidAState();
-    shouldSaveNvs = true;
-    dualPrintf("# [OK] DIR_A = %+d\n", motorA.encoderDirectionSign);
-  } else if (name == "dirb") {
-    motorB.encoderDirectionSign = (value >= 0.0) ? 1 : -1;
-    motorB.rpm = motorB.rpmFilt = motorB.kfRpm = 0.0;
-    motorB.kfInitialized = false;
-    resetPidBState();
-    shouldSaveNvs = true;
-    dualPrintf("# [OK] DIR_B = %+d\n", motorB.encoderDirectionSign);
-  } else if ((name == "caldone" || name == "caldonea" || name == "caldoneb") && value > 0.0) {
-    if (controlMode != MODE_CALIBRATE) {
-      dualPrintln("# [ERR] Send 'zero' first to enter MODE_CALIBRATE, turn wheel(s) N turns, then send 'caldone=N'.");
-      return;
-    }
-    bool calOk = false;
-    if (name == "caldone" || name == "caldonea") {
-      calOk |= calibrateMotorFromCounts(motorA, readEncoderCountA(), value);
-    }
-    if (name == "caldone" || name == "caldoneb") {
-      calOk |= calibrateMotorFromCounts(motorB, readEncoderCountB(), value);
-    }
-    if (calOk) {
-      shouldSaveNvs = true;
-    }
-  } else if (name == "step" && value > 0.0) {
-    startAutoTest(true, true, value);
   } else if (name == "plot") {
     teleplotEnabled = (value != 0.0);
     dualPrintf("# [OK] Teleplot streaming = %s\n", teleplotEnabled ? "ON" : "OFF");
   } else if (name == "hb") {
     heartbeatEnabled = (value != 0.0);
-    dualPrintf("# [OK] 500ms Heartbeat log = %s\n", heartbeatEnabled ? "ON" : "OFF");
-  } else if (name == "csv") {
-    csvLogEnabled = (value != 0.0);
-    dualPrintf("# [OK] CSV diagnostic log = %s\n", csvLogEnabled ? "ON" : "OFF");
-  } else if (name == "fallback") {
-    dualPrintln("# [INFO] Load-Pulse Fallback has been permanently removed (0% fake code policy — 100% True Hall Quadrature).");
-    return;
+    dualPrintf("# [OK] 500ms Heartbeat = %s\n", heartbeatEnabled ? "ON" : "OFF");
   } else if (name == "scan") {
     pinScannerEnabled = (value != 0.0);
     if (pinScannerEnabled && !pinScannerInitialized) {
       initCandidatePinScanner();
     }
-    dualPrintf("# [OK] Candidate GPIO Pin Scanner = %s\n", pinScannerEnabled ? "ON" : "OFF");
+    dualPrintf("# [OK] GPIO Pin Scanner = %s\n", pinScannerEnabled ? "ON" : "OFF");
   } else {
-    dualPrintf("# [WARN] Unhandled parameter '%s'\n", line.c_str());
-    return;
-  }
-  if (shouldSaveNvs) {
-    saveConfigToNvs();
+    dualPrintf("# [WARN] Unhandled parameter '%s'. Type 'help'.\n", line.c_str());
   }
 }
 
@@ -860,9 +538,9 @@ void pollSerialInput() {
 #endif
 }
 
-// Physical BOOT button (GPIO 0) non-blocking mode & motor switcher (read-only after boot):
-// - Short press (50..700 ms): Cycle M3 -> M1 -> M2 -> M4_RAMP -> M4_SINE -> STOP
-// - Long press (>= 900 ms): Cycle BOTH (A&B) -> MOTOR A ONLY -> MOTOR B ONLY
+// Physical BOOT button (GPIO 0):
+// - Short press (50..700 ms): Toggle RUN (OPEN_LOOP) <-> STOP
+// - Long press (>= 900 ms): Cycle BOTH -> MOTOR A -> MOTOR B
 static bool bootBtnPressed = false;
 static bool bootBtnLongHandled = false;
 static uint32_t bootBtnDownMs = 0;
@@ -897,22 +575,14 @@ void pollBootButton() {
     bootBtnPressed = false;
     bootBtnLastReleaseMs = nowMs;
     if (!bootBtnLongHandled && heldMs >= 50) {
-      if (controlMode == MODE_M3_LOAD) {
-        startMode1Sweep(M1_STEP_HOLD_MS);
-      } else if (controlMode == MODE_M1_SWEEP) {
-        startMode2Step(0.0);
-      } else if (controlMode == MODE_M2_STEP) {
-        startMode4Tracking(WAVE_TRAPEZOID_RAMP, m4PeriodMs);
-      } else if (controlMode == MODE_M4_TRACK && m4WaveProfile == WAVE_TRAPEZOID_RAMP) {
-        startMode4Tracking(WAVE_SINE, m4PeriodMs);
-      } else if (controlMode == MODE_M4_TRACK) {
-        resetAllPidAndStop(MODE_STOP);
-        dualPrintln("# [BOOT BTN] Switched to MODE_STOP.");
-      } else if (controlMode == MODE_STOP || controlMode == MODE_CALIBRATE) {
-        dualPrintf("# [BOOT BTN] Safety lock in %s — send 'm3' via Serial to start.\n",
-                   modeToString(controlMode));
+      if (controlMode == MODE_STOP || controlMode == MODE_CALIBRATE) {
+        resetPidA();
+        resetPidB();
+        controlMode = MODE_PID;
+        dualPrintln("# [BOOT BTN] Switched to MODE_PID.");
       } else {
-        startMode3Load();
+        stopAllMotors(MODE_STOP);
+        dualPrintln("# [BOOT BTN] Switched to MODE_STOP.");
       }
     }
   }

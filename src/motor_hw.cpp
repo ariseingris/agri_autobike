@@ -2,7 +2,6 @@
 
 #include <Arduino.h>
 #include <driver/gpio.h>
-#include <driver/pcnt.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -23,8 +22,6 @@ void writeDualSerial(const char *buf, size_t len, bool mirrorToUart0) {
   Serial.write(reinterpret_cast<const uint8_t *>(buf), len);
 #if DUAL_USB_UART_SERIAL
   if (mirrorToUart0) {
-    // Serial0 uses a 2048-byte async UART TX ringbuffer (configured in setup()),
-    // so writing complete Teleplot & Heartbeat packets never truncates or stalls loop().
     Serial0.write(reinterpret_cast<const uint8_t *>(buf), len);
   }
 #endif
@@ -65,161 +62,103 @@ void teleplotPrintf(const char *fmt, ...) {
 }
 
 // ============================================================================
-// 2. ESP32-S3 HARDWARE PCNT 4x QUADRATURE DECODER & ATOMIC SNAPSHOTS
+// 2. 4x GRAY-CODE QUADRATURE ENCODER ISR + PER-PIN EDGE DIAGNOSTICS
 // ============================================================================
-static constexpr pcnt_unit_t kPcntUnitA = PCNT_UNIT_0;
-static constexpr pcnt_unit_t kPcntUnitB = PCNT_UNIT_1;
-static constexpr pcnt_unit_t kPcntRawUnitA = PCNT_UNIT_2;
-static constexpr pcnt_unit_t kPcntRawUnitB = PCNT_UNIT_3;
-static constexpr int16_t kPcntHighLimit = 30000;
-static constexpr int16_t kPcntLowLimit = -30000;
-static constexpr int16_t kPcntRecenterThreshold = 20000;
+// State bits: (ChA << 1) | ChB. Index: (prevState << 2) | currState.
+// Forward (+1): ChA rising while ChB=1 (01->11->10->00->01).
+// Single-pin bounce (e.g. 00->10->00) produces -1 then +1 = 0 net count.
+static const int8_t DRAM_ATTR kQuadTable[16] = {
+    0,  1, -1,  0,
+   -1,  0,  0,  1,
+    1,  0,  0, -1,
+    0, -1,  1,  0
+};
 
-static long encoderCountA = 0;
-static int16_t lastHwCountA = 0;
-static int16_t lastRawHwCountA = 0;
-static unsigned long rawEdgesA = 0;
+static volatile long encoderCountA = 0;
+static volatile unsigned long edgesA_ChA = 0;
+static volatile unsigned long edgesA_ChB = 0;
+static volatile uint8_t prevQuadStateA = 0;
 static portMUX_TYPE encoderMuxA = portMUX_INITIALIZER_UNLOCKED;
 
-static long encoderCountB = 0;
-static int16_t lastHwCountB = 0;
-static int16_t lastRawHwCountB = 0;
-static unsigned long rawEdgesB = 0;
+static volatile long encoderCountB = 0;
+static volatile unsigned long edgesB_ChA = 0;
+static volatile unsigned long edgesB_ChB = 0;
+static volatile uint8_t prevQuadStateB = 0;
 static portMUX_TYPE encoderMuxB = portMUX_INITIALIZER_UNLOCKED;
 
-static void checkPcntErr(pcnt_unit_t unit, esp_err_t err) {
-  if (err != ESP_OK) {
-    dualPrintf("# [ERR] PCNT unit %d init failed (err=%d)\n",
-               static_cast<int>(unit), static_cast<int>(err));
-  }
+static inline uint8_t IRAM_ATTR readPairStateA() {
+  const uint8_t a = static_cast<uint8_t>(
+      gpio_get_level(static_cast<gpio_num_t>(ENCODER_A_CHA_PIN)) & 1);
+  const uint8_t b = static_cast<uint8_t>(
+      gpio_get_level(static_cast<gpio_num_t>(ENCODER_A_CHB_PIN)) & 1);
+  return static_cast<uint8_t>((a << 1) | b);
 }
 
-static void configurePcntQuadUnit(pcnt_unit_t unit, int pinA, int pinB) {
-  // Channel 0: pulse = ChA, ctrl = ChB
-  // Preserves exact sign convention: ChA rising while ChB=HIGH -> +1, ChB=LOW -> -1
-  pcnt_config_t ch0 = {};
-  ch0.pulse_gpio_num = pinA;
-  ch0.ctrl_gpio_num = pinB;
-  ch0.unit = unit;
-  ch0.channel = PCNT_CHANNEL_0;
-  ch0.pos_mode = PCNT_COUNT_INC;
-  ch0.neg_mode = PCNT_COUNT_DEC;
-  ch0.lctrl_mode = PCNT_MODE_REVERSE;
-  ch0.hctrl_mode = PCNT_MODE_KEEP;
-  ch0.counter_h_lim = kPcntHighLimit;
-  ch0.counter_l_lim = kPcntLowLimit;
-  checkPcntErr(unit, pcnt_unit_config(&ch0));
-
-  // Channel 1: pulse = ChB, ctrl = ChA (full 4x quadrature decoding in silicon)
-  pcnt_config_t ch1 = {};
-  ch1.pulse_gpio_num = pinB;
-  ch1.ctrl_gpio_num = pinA;
-  ch1.unit = unit;
-  ch1.channel = PCNT_CHANNEL_1;
-  ch1.pos_mode = PCNT_COUNT_DEC;
-  ch1.neg_mode = PCNT_COUNT_INC;
-  ch1.lctrl_mode = PCNT_MODE_REVERSE;
-  ch1.hctrl_mode = PCNT_MODE_KEEP;
-  ch1.counter_h_lim = kPcntHighLimit;
-  ch1.counter_l_lim = kPcntLowLimit;
-  checkPcntErr(unit, pcnt_unit_config(&ch1));
-
-  // Hardware APB glitch filter rejects brush/PWM EMI spikes (< 12.5 us @ 1000 APB cycles)
-  const uint16_t filterVal =
-      (ENCODER_PCNT_FILTER_APB_CYCLES > 1023) ? 1023 : ENCODER_PCNT_FILTER_APB_CYCLES;
-  checkPcntErr(unit, pcnt_set_filter_value(unit, filterVal));
-  checkPcntErr(unit, pcnt_filter_enable(unit));
-
-  pcnt_counter_pause(unit);
-  pcnt_counter_clear(unit);
-  pcnt_counter_resume(unit);
+static inline uint8_t IRAM_ATTR readPairStateB() {
+  const uint8_t a = static_cast<uint8_t>(
+      gpio_get_level(static_cast<gpio_num_t>(ENCODER_B_CHA_PIN)) & 1);
+  const uint8_t b = static_cast<uint8_t>(
+      gpio_get_level(static_cast<gpio_num_t>(ENCODER_B_CHB_PIN)) & 1);
+  return static_cast<uint8_t>((a << 1) | b);
 }
 
-static void configurePcntRawEdgeUnit(pcnt_unit_t unit, int pinA, int pinB) {
-  pcnt_config_t ch0 = {};
-  ch0.pulse_gpio_num = pinA;
-  ch0.ctrl_gpio_num = PCNT_PIN_NOT_USED;
-  ch0.unit = unit;
-  ch0.channel = PCNT_CHANNEL_0;
-  ch0.pos_mode = PCNT_COUNT_INC;
-  ch0.neg_mode = PCNT_COUNT_INC;
-  ch0.lctrl_mode = PCNT_MODE_KEEP;
-  ch0.hctrl_mode = PCNT_MODE_KEEP;
-  ch0.counter_h_lim = kPcntHighLimit;
-  ch0.counter_l_lim = kPcntLowLimit;
-  checkPcntErr(unit, pcnt_unit_config(&ch0));
-
-  pcnt_config_t ch1 = {};
-  ch1.pulse_gpio_num = pinB;
-  ch1.ctrl_gpio_num = PCNT_PIN_NOT_USED;
-  ch1.unit = unit;
-  ch1.channel = PCNT_CHANNEL_1;
-  ch1.pos_mode = PCNT_COUNT_INC;
-  ch1.neg_mode = PCNT_COUNT_INC;
-  ch1.lctrl_mode = PCNT_MODE_KEEP;
-  ch1.hctrl_mode = PCNT_MODE_KEEP;
-  ch1.counter_h_lim = kPcntHighLimit;
-  ch1.counter_l_lim = kPcntLowLimit;
-  checkPcntErr(unit, pcnt_unit_config(&ch1));
-
-  const uint16_t filterVal =
-      (ENCODER_PCNT_FILTER_APB_CYCLES > 1023) ? 1023 : ENCODER_PCNT_FILTER_APB_CYCLES;
-  checkPcntErr(unit, pcnt_set_filter_value(unit, filterVal));
-  checkPcntErr(unit, pcnt_filter_enable(unit));
-
-  pcnt_counter_pause(unit);
-  pcnt_counter_clear(unit);
-  pcnt_counter_resume(unit);
+static void IRAM_ATTR onEncoderAChA() {
+  portENTER_CRITICAL_ISR(&encoderMuxA);
+  edgesA_ChA++;
+  const uint8_t curr = readPairStateA();
+  encoderCountA += kQuadTable[(prevQuadStateA << 2) | curr];
+  prevQuadStateA = curr;
+  portEXIT_CRITICAL_ISR(&encoderMuxA);
 }
 
-static void enableEncoderPullups(int pin) {
-  gpio_pullup_en(static_cast<gpio_num_t>(pin));
-  gpio_pulldown_dis(static_cast<gpio_num_t>(pin));
+static void IRAM_ATTR onEncoderAChB() {
+  portENTER_CRITICAL_ISR(&encoderMuxA);
+  edgesA_ChB++;
+  const uint8_t curr = readPairStateA();
+  encoderCountA += kQuadTable[(prevQuadStateA << 2) | curr];
+  prevQuadStateA = curr;
+  portEXIT_CRITICAL_ISR(&encoderMuxA);
+}
+
+static void IRAM_ATTR onEncoderBChA() {
+  portENTER_CRITICAL_ISR(&encoderMuxB);
+  edgesB_ChA++;
+  const uint8_t curr = readPairStateB();
+  encoderCountB += kQuadTable[(prevQuadStateB << 2) | curr];
+  prevQuadStateB = curr;
+  portEXIT_CRITICAL_ISR(&encoderMuxB);
+}
+
+static void IRAM_ATTR onEncoderBChB() {
+  portENTER_CRITICAL_ISR(&encoderMuxB);
+  edgesB_ChB++;
+  const uint8_t curr = readPairStateB();
+  encoderCountB += kQuadTable[(prevQuadStateB << 2) | curr];
+  prevQuadStateB = curr;
+  portEXIT_CRITICAL_ISR(&encoderMuxB);
 }
 
 void initEncoderHardware() {
-  configurePcntQuadUnit(kPcntUnitA, ENCODER_A_CHA_PIN, ENCODER_A_CHB_PIN);
-  configurePcntRawEdgeUnit(kPcntRawUnitA, ENCODER_A_CHA_PIN, ENCODER_A_CHB_PIN);
-  configurePcntQuadUnit(kPcntUnitB, ENCODER_B_CHA_PIN, ENCODER_B_CHB_PIN);
-  configurePcntRawEdgeUnit(kPcntRawUnitB, ENCODER_B_CHA_PIN, ENCODER_B_CHB_PIN);
+  pinMode(ENCODER_A_CHA_PIN, INPUT_PULLUP);
+  pinMode(ENCODER_A_CHB_PIN, INPUT_PULLUP);
+  pinMode(ENCODER_B_CHA_PIN, INPUT_PULLUP);
+  pinMode(ENCODER_B_CHB_PIN, INPUT_PULLUP);
 
-  // Keep internal pull-ups enabled after both PCNT quad & raw units attach to the GPIO matrix
-  enableEncoderPullups(ENCODER_A_CHA_PIN);
-  enableEncoderPullups(ENCODER_A_CHB_PIN);
-  enableEncoderPullups(ENCODER_B_CHA_PIN);
-  enableEncoderPullups(ENCODER_B_CHB_PIN);
-}
+  prevQuadStateA = readPairStateA();
+  prevQuadStateB = readPairStateB();
 
-static long readPcntDeltaWithRecenter(pcnt_unit_t unit, int16_t &lastHwCount) {
-  int16_t hwCnt = 0;
-  pcnt_get_counter_value(unit, &hwCnt);
-  long delta = static_cast<long>(hwCnt - lastHwCount);
-  if (hwCnt >= kPcntRecenterThreshold || hwCnt <= -kPcntRecenterThreshold) {
-    pcnt_counter_pause(unit);
-    pcnt_get_counter_value(unit, &hwCnt);
-    delta = static_cast<long>(hwCnt - lastHwCount);
-    pcnt_counter_clear(unit);
-    pcnt_counter_resume(unit);
-    lastHwCount = 0;
-  } else {
-    lastHwCount = hwCnt;
-  }
-  return delta;
+  attachInterrupt(digitalPinToInterrupt(ENCODER_A_CHA_PIN), onEncoderAChA, CHANGE);
+  attachInterrupt(digitalPinToInterrupt(ENCODER_A_CHB_PIN), onEncoderAChB, CHANGE);
+  attachInterrupt(digitalPinToInterrupt(ENCODER_B_CHA_PIN), onEncoderBChA, CHANGE);
+  attachInterrupt(digitalPinToInterrupt(ENCODER_B_CHB_PIN), onEncoderBChB, CHANGE);
 }
 
 EncoderSnapshot takeEncoderSnapshotA() {
   EncoderSnapshot snap;
   portENTER_CRITICAL(&encoderMuxA);
-  const long delta = readPcntDeltaWithRecenter(kPcntUnitA, lastHwCountA);
-  if (delta != 0) {
-    encoderCountA += delta;
-  }
-  const long rawDelta = readPcntDeltaWithRecenter(kPcntRawUnitA, lastRawHwCountA);
-  if (rawDelta > 0) {
-    rawEdgesA += static_cast<unsigned long>(rawDelta);
-  }
   snap.count = encoderCountA;
-  snap.rawEdges = rawEdgesA;
+  snap.edgesA = edgesA_ChA;
+  snap.edgesB = edgesA_ChB;
   portEXIT_CRITICAL(&encoderMuxA);
   return snap;
 }
@@ -227,16 +166,9 @@ EncoderSnapshot takeEncoderSnapshotA() {
 EncoderSnapshot takeEncoderSnapshotB() {
   EncoderSnapshot snap;
   portENTER_CRITICAL(&encoderMuxB);
-  const long delta = readPcntDeltaWithRecenter(kPcntUnitB, lastHwCountB);
-  if (delta != 0) {
-    encoderCountB += delta;
-  }
-  const long rawDelta = readPcntDeltaWithRecenter(kPcntRawUnitB, lastRawHwCountB);
-  if (rawDelta > 0) {
-    rawEdgesB += static_cast<unsigned long>(rawDelta);
-  }
   snap.count = encoderCountB;
-  snap.rawEdges = rawEdgesB;
+  snap.edgesA = edgesB_ChA;
+  snap.edgesB = edgesB_ChB;
   portEXIT_CRITICAL(&encoderMuxB);
   return snap;
 }
@@ -252,51 +184,35 @@ long readEncoderCountB() {
 static void resetMotorEncoderRuntime(MotorChannel &m) {
   m.lastEncoderCount = 0;
   m.lastReportEncCount = 0;
-  m.lastRawEdges = 0;
-  m.deltaRawEdges = 0;
-  m.lastReportRawEdges = 0;
+  m.lastEdgesA = 0;
+  m.lastEdgesB = 0;
+  m.deltaEdgesA = 0;
+  m.deltaEdgesB = 0;
+  m.lastReportEdgesA = 0;
+  m.lastReportEdgesB = 0;
+  m.encoderDelta = 0;
   m.rawPulseHz = 0.0;
   m.loadPulseHzFilt = 0.0;
-  m.encoderDelta = 0;
   m.rpm = 0.0;
   m.rpmFilt = 0.0;
-  m.prevRpmFilt = 0.0;
-  m.kfRpm = 0.0;
-  m.kfInitialized = false;
-  m.hasEncoderFeedback = false;
-  m.noPulseTimeSec = 0.0;
-  m.encoderFault = false;
-  m.encoderFaultHalted = false;
-  m.polarityFault = false;
-  m.startupRampTimerSec = 0.0;
-}
-
-static void resetPcntUnit(pcnt_unit_t unit) {
-  pcnt_counter_pause(unit);
-  pcnt_counter_clear(unit);
-  pcnt_counter_resume(unit);
 }
 
 void zeroEncoders(bool zeroA, bool zeroB) {
   if (zeroA) {
     portENTER_CRITICAL(&encoderMuxA);
-    resetPcntUnit(kPcntUnitA);
-    resetPcntUnit(kPcntRawUnitA);
-    lastHwCountA = 0;
-    lastRawHwCountA = 0;
     encoderCountA = 0;
-    rawEdgesA = 0;
+    edgesA_ChA = 0;
+    edgesA_ChB = 0;
+    prevQuadStateA = readPairStateA();
     portEXIT_CRITICAL(&encoderMuxA);
     resetMotorEncoderRuntime(motorA);
   }
   if (zeroB) {
     portENTER_CRITICAL(&encoderMuxB);
-    resetPcntUnit(kPcntUnitB);
-    resetPcntUnit(kPcntRawUnitB);
-    lastHwCountB = 0;
-    lastRawHwCountB = 0;
     encoderCountB = 0;
-    rawEdgesB = 0;
+    edgesB_ChA = 0;
+    edgesB_ChB = 0;
+    prevQuadStateB = readPairStateB();
     portEXIT_CRITICAL(&encoderMuxB);
     resetMotorEncoderRuntime(motorB);
   }
@@ -392,10 +308,9 @@ void setMotorOutput(MotorChannel &m, double command) {
   m.pwmCommand = static_cast<double>(signedPwm);
   const int pwm = static_cast<int>(labs(signedPwm));
 
-  // Only zero the inactive channel so the active PWM pin never glitches to 0.
   if (pwm == 0) {
     writeMotorPwm(m, 0, 0);
-  } else if (command > 0.0) {
+  } else if (signedPwm > 0) {
     writeMotorPwm(m, pwm, 0);
   } else {
     writeMotorPwm(m, 0, pwm);
@@ -403,42 +318,25 @@ void setMotorOutput(MotorChannel &m, double command) {
 }
 
 // ============================================================================
-// 5. MOTOR CHANNEL DEFAULTS, LABELS & PID DISPATCHERS
+// 5. MOTOR CHANNEL HELPERS
 // ============================================================================
 void initMotorChannelDefaults() {
   initPidADefaults();
   initPidBDefaults();
 }
 
-bool isClosedLoopPidMode(ControlMode m) {
-  return (m == MODE_M2_STEP || m == MODE_M3_LOAD || m == MODE_M4_TRACK ||
-          m == MODE_AUTOTEST);
-}
-
 const char *modeToString(ControlMode m) {
   switch (m) {
     case MODE_STOP:
       return "STOP";
-    case MODE_M1_SWEEP:
-      return "M1_OPENLOOP_DEADZONE_SWEEP";
-    case MODE_M2_STEP:
-      return "M2_NOLOAD_STEP_RESPONSE";
-    case MODE_M3_LOAD:
-      return "M3_LOAD_DISTURBANCE_PID";
-    case MODE_M4_TRACK:
-      return (m4WaveProfile == WAVE_SINE) ? "M4_SINE_TRACKING" : "M4_RAMP_TRACKING";
-    case MODE_CALIBRATE:
-      return "CALIBRATE";
     case MODE_OPEN_LOOP:
       return "OPEN_LOOP";
-    case MODE_AUTOTEST:
-      return "AUTOTEST";
+    case MODE_CALIBRATE:
+      return "CALIBRATE";
     case MODE_SELF_TEST:
       return "SELF_TEST";
-    case MODE_DIAG:
-      return "OPEN_LOOP_DIAG";
-    case MODE_SYSID:
-      return "SYSID_FOPDT_OPENLOOP";
+    case MODE_PID:
+      return "PID";
     default:
       return "UNKNOWN";
   }
@@ -457,41 +355,10 @@ const char *activeMotorsLabel() {
   return "NONE";
 }
 
-void checkOpenLoopPolarity(MotorChannel &m) {
-  if (m.rpmValid && ((m.openLoopPwm >= 80.0 && m.rpmFilt < -5.0) ||
-                     (m.openLoopPwm <= -80.0 && m.rpmFilt > 5.0))) {
-    m.oppositePolarityTicks++;
-    if (m.oppositePolarityTicks == 15) {
-      dualPrintf(
-          "# [WARN Motor %s] Open-loop RPM is opposite to PWM! Send 'dirflip%c' "
-          "before enabling PID.\n",
-          m.label, (m.label[0] == 'A') ? 'a' : 'b');
-    }
-  } else {
-    m.oppositePolarityTicks = 0;
-  }
-}
-
-void resetMotorPidState(MotorChannel &m) {
-  if (&m == &motorA) {
-    resetPidAState();
-  } else {
-    resetPidBState();
-  }
-}
-
-void resetAllPidAndStop(ControlMode nextMode) {
-  resetPidAState();
-  resetPidBState();
+void stopAllMotors(ControlMode nextMode) {
+  resetPidA();
+  resetPidB();
   setMotorOutput(motorA, 0.0);
   setMotorOutput(motorB, 0.0);
   controlMode = nextMode;
-}
-
-void applySimcTuning(MotorChannel &m) {
-  if (&m == &motorA) {
-    applySimcTuningA();
-  } else {
-    applySimcTuningB();
-  }
 }

@@ -2,7 +2,7 @@
 
 #include <Arduino.h>
 
-// Telemetry & reporting
+// Telemetry & status output
 void printHeartbeat(bool updateReportCounters = true);
 void printStatus();
 void printHelp();
