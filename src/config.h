@@ -43,7 +43,9 @@ constexpr uint32_t RPM_SAMPLE_TIME_US = DEFAULT_SAMPLE_TIME_MS * 1000UL;
 constexpr uint32_t TELEMETRY_INTERVAL_US = 50000;             // 50 ms (20 Hz Teleplot stream)
 constexpr uint32_t DIAG_LOG_INTERVAL_MS = 100;                // 100 ms (10 Hz Diagnostic log)
 constexpr uint32_t HEARTBEAT_INTERVAL_MS = 500;               // 500 ms status summary
-constexpr uint32_t ENCODER_GLITCH_FILTER_US = 15;             // Ignore edges <15 us apart
+// ESP32-S3 Hardware PCNT APB glitch filter threshold (10-bit: 0..1023 APB clock cycles @ 80 MHz).
+// 1000 cycles = 12.5 us symmetric hardware glitch rejection before quadrature state machine.
+constexpr uint16_t ENCODER_PCNT_FILTER_APB_CYCLES = 1000;
 
 #ifndef DEBUG_PLOT
 #define DEBUG_PLOT 1
@@ -58,16 +60,20 @@ constexpr bool MIRROR_TELEPLOT_TO_UART0 = true;
 // Keep GPIO pin scanner OFF by default so unused pins (and strapping pins) are not pulled up.
 constexpr bool ENABLE_CANDIDATE_PIN_SCANNER = false;
 
-// Use True Closed-Loop Hall Quadrature mode by default for the 4-Mode Industrial PID Suite.
-constexpr bool ENABLE_LOAD_PULSE_FALLBACK = false;
+// 100% Pure Hall Quadrature measurement policy:
+// No synthetic Load-Pulse Fallback is permitted. If encoder pulses are missing while
+// PWM is driven above stiction, the firmware reports an explicit ENCODER/STALL fault.
+constexpr int ENCODER_FAULT_MIN_PWM = 100;        // Minimum |PWM| to check for missing pulses / stall
+constexpr double ENCODER_FAULT_WARN_SEC = 1.0;    // 1.0 s with 0 pulses while driven -> WARN FAULT
+constexpr double ENCODER_FAULT_HALT_SEC = 3.0;    // 3.0 s continuous 0 pulses in closed-loop PID -> SAFE HALT (PWM=0)
 
 // ============================================================================
 // 3. MOTOR, ENCODER & GEARBOX (Actual Measured No-Load Speed <= 40 RPM @ PWM=255)
 // ============================================================================
 constexpr double MOTOR_RATED_RPM = 40.0;
 constexpr double ENCODER_PPR = 16.0;           // 16.0 (or 11.0 / 13.0 depending on batch)
-constexpr double ENCODER_DECODE_FACTOR = 2.0;  // 2x decoding (both edges of Channel A)
-constexpr double ENCODER_GEAR_RATIO = 30.0;    // Default gear ratio factor (960 CPR nominal)
+constexpr double ENCODER_DECODE_FACTOR = 4.0;  // 4x hardware PCNT quadrature decoding (both edges of ChA & ChB)
+constexpr double ENCODER_GEAR_RATIO = 30.0;    // Default gear ratio factor (1920 CPR nominal @ 4x)
 
 constexpr double ENCODER_A_CPR_OVERRIDE = 0.0;
 constexpr double ENCODER_B_CPR_OVERRIDE = 0.0;
@@ -86,11 +92,13 @@ constexpr int ENCODER_B_DIRECTION_SIGN = 1;
 // ============================================================================
 // 4. NON-SATURATED OPERATING ZONE (60%-75% PWM) & LOW-RPM PI CONFIGURATION
 // ============================================================================
-// Actual measured no-load RPM_max at PWM = 255 (100%) is <= 40 RPM on BOTH motors:
-// - Default RPM_max (A & B): 37.0 RPM (<= 40 RPM; auto-measured & updated after Mode 1 'm1' sweep)
-// - Default Target Setpoint (~65% RPM_max): 24.0 RPM for BOTH Motor A & Motor B (within 20-26 RPM)
+// Provisional bench defaults (assuming default 1920 CPR @ 4x PCNT; auto-updated & saved to NVS
+// after Mode 1 'm1' sweep; physical CPR & L298N supply voltage vs 200 RPM rated spec
+// remain to be verified via 'zero -> caldone=N' and multimeter check):
+// - Motor A default: RPM_max = 36.0 RPM -> 65% Target SP_A = 23.5 RPM (Kff_A = 7.064)
+// - Motor B default: RPM_max = 31.0 RPM -> 65% Target SP_B = 20.0 RPM (Kff_B = 8.300)
 // - Steady-state no-load PWM: 65% * 255 = 166/255 (inside 150-190 / 60%-75%),
-//   leaving 35% (+89 PWM) headroom up to 255 for external load compensation.
+//   leaving ~35% (+89 PWM) headroom up to 255 for external load compensation.
 constexpr bool AUTO_SELF_TEST_ON_BOOT = false;
 constexpr bool AUTO_LOCK_70PCT_BASELINE_RPM = false;
 
@@ -103,25 +111,31 @@ constexpr int MOTOR_RUN_DIRECTION = 1;
 
 constexpr bool PID_CONTROL_ENABLED = true;
 
-// Per-motor measured max RPM (<= 40 RPM) & nominal ~160 PWM setpoints (from M1/M2 hardware calibration)
-constexpr double MOTOR_A_MAX_RPM = 24.4;
-constexpr double MOTOR_B_MAX_RPM = 30.8;
+// Per-motor default max RPM, breakaway stiction PWM, & nominal ~65% PWM setpoints
+// (Auto-overwritten in NVS Flash whenever a valid Mode 1 'm1' sweep completes)
+constexpr double MOTOR_A_MAX_RPM = 36.0;
+constexpr double MOTOR_B_MAX_RPM = 31.0;
+constexpr int MOTOR_A_STICTION_PWM = 50;          // Measured M1 breakaway stiction on Motor A (19.6%)
+constexpr int MOTOR_B_STICTION_PWM = 50;          // Measured M1 breakaway stiction on Motor B (19.6%)
+constexpr int MOTOR_A_NOMINAL_PWM = MOTOR_RUN_PWM; // 166 / 255 (65.1% no-load baseline for Motor A)
+constexpr int MOTOR_B_NOMINAL_PWM = MOTOR_RUN_PWM; // 166 / 255 (65.1% no-load baseline for Motor B)
 constexpr double TARGET_HEADROOM_RATIO = 0.65;    // 65% of RPM_max
 
-constexpr double PID_SETPOINT_RPM_A = 18.5;       // Measured ~160 PWM no-load zone on Motor A
-constexpr double PID_SETPOINT_RPM_B = 20.0;       // Measured ~160 PWM no-load zone on Motor B
-constexpr double PID_SETPOINT_RPM = 18.5;
+constexpr double PID_SETPOINT_RPM_A = 23.5;       // ~65% of 36.0 RPM (maps to PWM ~166 on Motor A)
+constexpr double PID_SETPOINT_RPM_B = 20.0;       // ~65% of 31.0 RPM (maps to PWM ~166 on Motor B)
+constexpr double PID_SETPOINT_RPM = PID_SETPOINT_RPM_A;
 
-// Default PI controller gains (Kd = 0.0 initially to avoid encoder quantization noise)
-constexpr double PID_KP_A = 2.60;
-constexpr double PID_KI_A = 8.00;
+// Default PI controller gains (Kd = 0.0 initially to avoid encoder quantization noise;
+// tuned so 0.625 RPM/count quantization @ 1920 CPR, 50 ms does not cause self-induced PWM hunting at no-load)
+constexpr double PID_KP_A = 1.50;
+constexpr double PID_KI_A = 4.20;
 constexpr double PID_KD_A = 0.00;
-constexpr double PID_KFF_A = static_cast<double>(MOTOR_RUN_PWM) / PID_SETPOINT_RPM_A;
+constexpr double PID_KFF_A = static_cast<double>(MOTOR_A_NOMINAL_PWM) / PID_SETPOINT_RPM_A; // 166 / 23.5 = 7.064
 
-constexpr double PID_KP_B = 2.60;
-constexpr double PID_KI_B = 8.00;
+constexpr double PID_KP_B = 1.40;
+constexpr double PID_KI_B = 4.00;
 constexpr double PID_KD_B = 0.00;
-constexpr double PID_KFF_B = static_cast<double>(MOTOR_RUN_PWM) / PID_SETPOINT_RPM_B;
+constexpr double PID_KFF_B = static_cast<double>(MOTOR_B_NOMINAL_PWM) / PID_SETPOINT_RPM_B; // 166 / 20.0 = 8.300
 
 constexpr double PID_KP = PID_KP_A;
 constexpr double PID_KI = PID_KI_A;
@@ -129,16 +143,17 @@ constexpr double PID_KD = 0.00;
 constexpr double PID_KFF = PID_KFF_A;
 
 constexpr int MOTOR_DEADZONE_PWM = 25;            // Dynamic Coulomb running floor (breakaway stiction is tracked separately)
-constexpr double RPM_LPF_ALPHA = 0.25;            // Tunable EMA low-pass filter (0.05..1.0)
+constexpr double RPM_LPF_ALPHA = 0.35;            // Single-stage low-latency EMA LPF (0.05..1.0, tau ~ 93 ms @ Ts=50ms)
 
-// 1D Adaptive Velocity Kalman Filter (suppresses low-RPM encoder quantization noise while preserving fast step edges)
-constexpr bool ENABLE_KALMAN_FILTER = true;
-constexpr double KALMAN_PROCESS_NOISE_Q = 0.45;   // Process noise variance Q (tunable via 'kfq=X')
-constexpr double KALMAN_MEASUREMENT_NOISE_R = 1.80; // Measurement quantization variance R ~ (1.25 RPM)^2 (tunable via 'kfr=X')
+// Optional 1D Adaptive Velocity Kalman Filter (OFF by default so only 1 lightweight EMA stage runs;
+// if enabled via 'kf=1', it replaces EMA rather than cascading 2 filters in series)
+constexpr bool ENABLE_KALMAN_FILTER = false;
+constexpr double KALMAN_PROCESS_NOISE_Q = 0.20;   // Process noise variance Q (tunable via 'kfq=X')
+constexpr double KALMAN_MEASUREMENT_NOISE_R = 2.50; // Measurement quantization variance R (tunable via 'kfr=X')
 
-// --- Open-Loop FOPDT Plant ID G(s)=Kdc*e^(-Ls)/(tau*s+1) + SIMC auto-tune + Dynamic PID + De-Saturation ---
+// --- Open-Loop FOPDT Plant ID G(s)=Kdc*e^(-Ls)/(tau*s+1) + SIMC auto-tune + Dynamic PID + Saturation Monitor ---
 constexpr bool ENABLE_DYNAMIC_PID = true;         // 'dyn=1|0': dynamic gain zones + inverse G(s) feedforward
-constexpr bool ENABLE_DESAT_GOVERNOR = true;      // 'desat=1|0': auto SP governor out of PWM saturation
+constexpr bool ENABLE_DESAT_GOVERNOR = false;     // 'desat=1|0': saturation warning monitor only (never mutates user Setpoint)
 constexpr double IMC_LAMBDA_RATIO = 1.0;          // lambda = max(IMC_LAMBDA_MIN_S, ratio * tau) ('lambda=X', 0.4..2.0)
 constexpr double IMC_LAMBDA_MIN_S = 0.18;
 constexpr double SIMC_KP_MAX = 5.0;               // PWM/RPM cap (limits encoder-quantization noise amplification)
