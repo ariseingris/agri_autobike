@@ -19,6 +19,7 @@ void initPidADefaults() {
   motorA.activeInTest = true;
   motorA.countsPerRev = ENCODER_A_COUNTS_PER_REV;
   motorA.encoderDirectionSign = (ENCODER_A_DIRECTION_SIGN >= 0) ? 1 : -1;
+  motorA.motorPwmSign = (MOTOR_A_PWM_SIGN >= 0) ? 1 : -1;
   motorA.openLoopPwm = kInitialOpenLoopPwm;
 
   motorA.setpointRpm = PID_SETPOINT_RPM_A;
@@ -32,6 +33,8 @@ void initPidADefaults() {
 }
 
 void resetPidA() {
+  motorA.rampedSetpointRpm = 0.0;
+  motorA.syncOffsetRpm = 0.0;
   motorA.integral = 0.0;
   motorA.prevRpmFilt = motorA.rpmFilt;
   motorA.pidFfTerm = 0.0;
@@ -89,7 +92,17 @@ void runPidA(double dt) {
     return;
   }
 
-  const double sp = motorA.setpointRpm;
+  // Soft-start ramp toward target setpoint (0 -> 115 RPM in 0.5 s)
+  const double maxStep = PID_RAMP_RATE_RPM_PER_SEC * dt;
+  const double spDiff = motorA.setpointRpm - motorA.rampedSetpointRpm;
+  if (fabs(spDiff) <= maxStep) {
+    motorA.rampedSetpointRpm = motorA.setpointRpm;
+  } else {
+    motorA.rampedSetpointRpm += (spDiff > 0.0) ? maxStep : -maxStep;
+  }
+
+  const double sp = constrain(motorA.rampedSetpointRpm + motorA.syncOffsetRpm,
+                              -motorA.maxRpm, motorA.maxRpm);
   const double err = sp - motorA.rpmFilt;
   const double ffTerm = motorA.kff * sp;
   const double pTerm = motorA.kp * err;
@@ -97,8 +110,11 @@ void runPidA(double dt) {
       (motorA.kd > 0.0) ? (-motorA.kd * (motorA.rpmFilt - motorA.prevRpmFilt) / dt) : 0.0;
   motorA.prevRpmFilt = motorA.rpmFilt;
 
+  // Limit integral windup while wheels are stopped (e.g., before 12V power switch is ON)
+  const double activeILimit =
+      (fabs(motorA.rpmFilt) < 2.0) ? PID_STALL_INTEGRAL_LIMIT : PID_INTEGRAL_LIMIT;
   double iTerm = motorA.integral + motorA.ki * err * dt;
-  iTerm = constrain(iTerm, -PID_INTEGRAL_LIMIT, PID_INTEGRAL_LIMIT);
+  iTerm = constrain(iTerm, -activeILimit, activeILimit);
 
   const double uUnsat = ffTerm + pTerm + iTerm + dTerm;
   double uSat = constrain(uUnsat, static_cast<double>(PID_PWM_MIN),
@@ -108,7 +124,7 @@ void runPidA(double dt) {
   const double satErr = uSat - uUnsat;
   if (fabs(satErr) > 1e-6 && motorA.ki > 0.0) {
     const double kbDt = fmin(0.85, PID_ANTI_WINDUP_KB * dt);
-    iTerm = constrain(iTerm + kbDt * satErr, -PID_INTEGRAL_LIMIT, PID_INTEGRAL_LIMIT);
+    iTerm = constrain(iTerm + kbDt * satErr, -activeILimit, activeILimit);
     uSat = constrain(ffTerm + pTerm + iTerm + dTerm,
                      static_cast<double>(PID_PWM_MIN),
                      static_cast<double>(PID_PWM_MAX));

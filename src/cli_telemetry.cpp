@@ -6,7 +6,9 @@
 #include <stdlib.h>
 
 #include "config.h"
+#include "fs_storage.h"
 #include "motor_hw.h"
+#include "net_ota_ws.h"
 #include "nvs_storage.h"
 #include "pid_a.h"
 #include "pid_b.h"
@@ -69,9 +71,10 @@ void printHeartbeat(bool updateReportCounters) {
       (controlMode == MODE_SELF_TEST) ? currentSelfTestStepName() : "";
 
   dualPrintf(
-      "# -------------------- [t=%6.1fs | Ts=%lums (dt=%5.2fms) | MODE=%s | ACTIVE=%s %s] --------------------\n",
+      "# -------------------- [t=%6.1fs | Ts=%lums (dt=%5.2fms) | MODE=%s | ACTIVE=%s %s| SYNC=%s(err=%+.0f dSP=%+.2f)] --------------------\n",
       millis() / 1000.0, static_cast<unsigned long>(sampleTimeMs),
-      lastLoopDt * 1000.0, modeToString(controlMode), activeMotorsLabel(), subState);
+      lastLoopDt * 1000.0, modeToString(controlMode), activeMotorsLabel(), subState,
+      syncEnabled ? "ON" : "OFF", lastSyncErrCounts, lastSyncCorrRpm);
   printSidePulseReport(motorA, snapA, lvl4, lvl5, "IN1", "IN2", updateReportCounters);
   printSidePulseReport(motorB, snapB, lvl6, lvl7, "IN3", "IN4", updateReportCounters);
 
@@ -106,6 +109,8 @@ void printStatus() {
       motorB.activeInTest ? 1 : 0, motorB.setpointRpm, motorB.kp, motorB.ki, motorB.kd, motorB.kff,
       motorB.openLoopPwm, motorB.countsPerRev, motorB.encoderDirectionSign);
   printHeartbeat(false);
+  printNetStatus();
+  printFsStatus();
   dualPrintln("# ==========================================================================");
 }
 
@@ -122,6 +127,9 @@ void printHelp() {
   dualPrintln("#   selftest (or test)   : 10-step CH1/CH2 FWD-REV + auto Encoder swap check");
   dualPrintln("#   zero -> caldone=N    : Zero counters, hand-turn N turns, compute CPR & DIR");
   dualPrintln("#   cpr=X (cpra/cprb)    : Set Counts-Per-Revolution | dirflip (dirflipa/b)");
+  dualPrintln("#   sync=1|0 ksync=X trim=X : Straight-line A/B sync & wheel B diameter trim");
+  dualPrintln("#   save | flush | fsinfo   : Save /config.json or /last_run.csv (STOP mode only)");
+  dualPrintln("#   wifi | fs=1|0 | fsms=X  : SoftAP/OTA/WS status | WS failsafe toggle & timeout");
   dualPrintln("#   hb=1|0  plot=1|0  ts=X  alpha=X  scan=1|0  resetcfg  status  help");
   dualPrintln("# =======================================================================");
 }
@@ -136,11 +144,13 @@ void streamTeleplot() {
 
   teleplotPrintf(
       ">sp_a:%.1f\n>rpm_a:%.2f\n>rpm_raw_a:%.2f\n>pwm_a:%.0f\n>pct_a:%.1f\n>pid_boost_a:%.1f\n>pulse_hz_a:%.1f\n>enc_a:%ld\n"
-      ">sp_b:%.1f\n>rpm_b:%.2f\n>rpm_raw_b:%.2f\n>pwm_b:%.0f\n>pct_b:%.1f\n>pid_boost_b:%.1f\n>pulse_hz_b:%.1f\n>enc_b:%ld\n",
+      ">sp_b:%.1f\n>rpm_b:%.2f\n>rpm_raw_b:%.2f\n>pwm_b:%.0f\n>pct_b:%.1f\n>pid_boost_b:%.1f\n>pulse_hz_b:%.1f\n>enc_b:%ld\n"
+      ">sync_err_cnt:%.1f\n",
       spA, motorA.rpmFilt, motorA.rpm, motorA.pwmCommand, pctA, boostA,
       motorA.loadPulseHzFilt, motorA.lastEncoderCount,
       spB, motorB.rpmFilt, motorB.rpm, motorB.pwmCommand, pctB, boostB,
-      motorB.loadPulseHzFilt, motorB.lastEncoderCount);
+      motorB.loadPulseHzFilt, motorB.lastEncoderCount,
+      lastSyncErrCounts);
 }
 
 // ============================================================================
@@ -206,6 +216,7 @@ void handleCommandLine(String line) {
     } else if (name == "pid" || name == "m3") {
       resetPidA();
       resetPidB();
+      resetSyncReference();
       if (motorA.activeInTest && fabs(motorA.setpointRpm) < 0.5) {
         motorA.setpointRpm = PID_SETPOINT_RPM_A;
       }
@@ -287,7 +298,16 @@ void handleCommandLine(String line) {
       motorB.encoderDirectionSign = -motorB.encoderDirectionSign;
       motorB.rpm = motorB.rpmFilt = 0.0;
       dualPrintf("# [OK] Flipped DIR_B -> %+d\n", motorB.encoderDirectionSign);
+    } else if (name == "wifi" || name == "net") {
+      printNetStatus();
+    } else if (name == "fsinfo") {
+      printFsStatus();
+    } else if (name == "save") {
+      saveConfigToFs();
+    } else if (name == "flush") {
+      flushFlightRingToFs();
     } else if (name == "resetcfg" || name == "default") {
+      resetConfigOnFs();
       clearNvsConfig();
     } else {
       dualPrintf("# [WARN] Unknown command '%s'. Type 'help' for list.\n", line.c_str());
@@ -330,6 +350,7 @@ void handleCommandLine(String line) {
       stopAllMotors(MODE_STOP);
       dualPrintln("# [OK] SP = 0 -> Motors stopped (MODE_STOP).");
     } else {
+      resetSyncReference();
       controlMode = MODE_PID;
       dualPrintf("# [OK] PID SP (%s) = %+.1f RPM\n", activeMotorsLabel(), value);
     }
@@ -488,6 +509,27 @@ void handleCommandLine(String line) {
   } else if (name == "hb") {
     heartbeatEnabled = (value != 0.0);
     dualPrintf("# [OK] 500ms Heartbeat = %s\n", heartbeatEnabled ? "ON" : "OFF");
+  } else if (name == "sync") {
+    syncEnabled = (value != 0.0);
+    resetSyncReference();
+    dualPrintf("# [OK] Cross-Coupled A/B Sync = %s (ksync=%.4f, trim=%.4f)\n",
+               syncEnabled ? "ON" : "OFF", syncKp, wheelTrimB);
+  } else if (name == "ksync" && value >= 0.0) {
+    syncKp = constrain(value, 0.0, 0.2);
+    dualPrintf("# [OK] Sync gain ksync = %.4f RPM/count\n", syncKp);
+  } else if (name == "trim" && value > 0.5) {
+    wheelTrimB = constrain(value, 0.90, 1.10);
+    resetSyncReference();
+    dualPrintf("# [OK] Wheel B trim = %.4f\n", wheelTrimB);
+  } else if (name == "fs") {
+    wsFailsafeEnabled = (value != 0.0);
+    dualPrintf("# [OK] WebSocket failsafe = %s (%lu ms)\n",
+               wsFailsafeEnabled ? "ON" : "OFF",
+               static_cast<unsigned long>(wsFailsafeTimeoutMs));
+  } else if (name == "fsms") {
+    wsFailsafeTimeoutMs = static_cast<uint32_t>(constrain(lround(value), 500L, 30000L));
+    dualPrintf("# [OK] WebSocket failsafe timeout = %lu ms\n",
+               static_cast<unsigned long>(wsFailsafeTimeoutMs));
   } else if (name == "scan") {
     pinScannerEnabled = (value != 0.0);
     if (pinScannerEnabled && !pinScannerInitialized) {
@@ -578,6 +620,8 @@ void pollBootButton() {
       if (controlMode == MODE_STOP || controlMode == MODE_CALIBRATE) {
         resetPidA();
         resetPidB();
+        resetSyncReference();
+        startNewFlightRun();
         controlMode = MODE_PID;
         dualPrintln("# [BOOT BTN] Switched to MODE_PID.");
       } else {

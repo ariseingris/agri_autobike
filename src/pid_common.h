@@ -11,7 +11,8 @@ enum ControlMode : int {
   MODE_OPEN_LOOP = 1,  // Continuous open-loop PWM drive (never auto-halts)
   MODE_CALIBRATE = 2,  // Hand-turn CPR calibration (zero -> caldone=N)
   MODE_SELF_TEST = 3,  // 10-step automatic CH1 / CH2 forward-reverse & encoder check
-  MODE_PID = 4         // Closed-loop PI + Feedforward + Back-Calc Anti-Windup
+  MODE_PID = 4,        // Closed-loop PI + Feedforward + Back-Calc Anti-Windup
+  MODE_OTA = 5         // Safe OTA Flash update lock (PWM = 0, ISRs detached)
 };
 
 struct EncoderSnapshot {
@@ -33,6 +34,7 @@ struct MotorChannel {
   bool activeInTest;
   double countsPerRev;
   int encoderDirectionSign;
+  int motorPwmSign;
 
   double openLoopPwm;
   double pwmCommand;
@@ -41,6 +43,8 @@ struct MotorChannel {
 
   // Closed-loop PI + Feedforward state
   double setpointRpm;
+  double rampedSetpointRpm;
+  double syncOffsetRpm;
   double maxRpm;
   double pwmMin;
   double kp;
@@ -90,3 +94,16 @@ extern uint32_t telemetryIntervalUs;
 extern double lastLoopDt;
 extern bool teleplotEnabled;
 extern bool heartbeatEnabled;
+
+// Cross-coupled straight-line sync state (main.cpp)
+extern bool syncEnabled;
+extern double syncKp;
+extern double wheelTrimB;
+extern double lastSyncErrCounts;
+extern double lastSyncCorrRpm;
+void resetSyncReference();
+
+// OTA safety interlock & WebSocket failsafe state (main.cpp)
+extern volatile bool otaInProgress;
+extern bool wsFailsafeEnabled;
+extern uint32_t wsFailsafeTimeoutMs;

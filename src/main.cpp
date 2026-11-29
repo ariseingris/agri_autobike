@@ -4,7 +4,9 @@
 
 #include "cli_telemetry.h"
 #include "config.h"
+#include "fs_storage.h"
 #include "motor_hw.h"
+#include "net_ota_ws.h"
 #include "nvs_storage.h"
 #include "pid_a.h"
 #include "pid_b.h"
@@ -17,7 +19,7 @@
 extern const double kInitialOpenLoopPwm =
     static_cast<double>(MOTOR_RUN_DIRECTION >= 0 ? MOTOR_RUN_PWM : -MOTOR_RUN_PWM);
 
-ControlMode controlMode = MODE_PID;
+ControlMode controlMode = MODE_STOP;
 double encoderPpr = ENCODER_PPR;
 double encoderGearRatio = ENCODER_GEAR_RATIO;
 double lpfAlpha = RPM_LPF_ALPHA;
@@ -28,6 +30,56 @@ uint32_t telemetryIntervalUs = TELEMETRY_INTERVAL_US;
 double lastLoopDt = 0.0;
 bool teleplotEnabled = (DEBUG_PLOT != 0);
 bool heartbeatEnabled = true;
+
+bool syncEnabled = SYNC_ENABLED_DEFAULT;
+double syncKp = SYNC_KP_RPM_PER_COUNT;
+double wheelTrimB = WHEEL_TRIM_B_DEFAULT;
+double lastSyncErrCounts = 0.0;
+double lastSyncCorrRpm = 0.0;
+volatile bool otaInProgress = false;
+bool wsFailsafeEnabled = WS_FAILSAFE_ENABLED_DEFAULT;
+uint32_t wsFailsafeTimeoutMs = WS_FAILSAFE_TIMEOUT_MS_DEFAULT;
+static long syncRefEncA = 0;
+static long syncRefEncB = 0;
+
+void resetSyncReference() {
+  syncRefEncA = motorA.lastEncoderCount;
+  syncRefEncB = motorB.lastEncoderCount;
+  lastSyncErrCounts = 0.0;
+  lastSyncCorrRpm = 0.0;
+  motorA.syncOffsetRpm = 0.0;
+  motorB.syncOffsetRpm = 0.0;
+}
+
+static void updateCrossCoupledSync() {
+  const bool straightDriving =
+      syncEnabled && (controlMode == MODE_PID) &&
+      motorA.activeInTest && motorB.activeInTest &&
+      (fabs(motorA.setpointRpm - motorB.setpointRpm) < 0.5) &&
+      (fabs(motorA.setpointRpm) >= 5.0);
+
+  if (!straightDriving) {
+    resetSyncReference();
+    return;
+  }
+
+  // Keep reference fresh while both wheels are stopped (waiting for 12V switch)
+  if (fabs(motorA.rpmFilt) < 2.0 && fabs(motorB.rpmFilt) < 2.0) {
+    resetSyncReference();
+    return;
+  }
+
+  const double progA =
+      static_cast<double>(motorA.lastEncoderCount - syncRefEncA) * motorA.encoderDirectionSign;
+  const double progB =
+      static_cast<double>(motorB.lastEncoderCount - syncRefEncB) * motorB.encoderDirectionSign * wheelTrimB;
+
+  lastSyncErrCounts = progA - progB;
+  lastSyncCorrRpm = constrain(syncKp * lastSyncErrCounts,
+                              -SYNC_MAX_CORRECTION_RPM, SYNC_MAX_CORRECTION_RPM);
+  motorA.syncOffsetRpm = -lastSyncCorrRpm;
+  motorB.syncOffsetRpm = +lastSyncCorrRpm;
+}
 
 static uint32_t lastRpmTimeUs = 0;
 static uint32_t lastTelemetryTimeUs = 0;
@@ -52,11 +104,14 @@ void setup() {
   }
   initMotorPwm(motorA);
   initMotorPwm(motorB);
+  stopAllMotors(MODE_STOP);  // Safe boot default: always stay stopped until commanded
 
   for (int i = 1; i <= 4; ++i) {
     delay(500);
-    dualPrintf("# [BOOT %d/4] ESP32-S3 Lightweight PI + Feedforward @ 115200 baud...\n", i);
+    dualPrintf("# [BOOT %d/4] ESP32-S3 PI+FF + SoftAP/OTA/LittleFS/WS @ 115200 baud...\n", i);
   }
+
+  initFsStorage();
 
   dualPrintln("# =======================================================================");
   dualPrintln("# ESP32-S3 + L298N + 2x JGB37-545 — Clean PI + Feedforward Controller");
@@ -66,8 +121,10 @@ void setup() {
   dualPrintf("# SIDE B (OUT3/4): IN3=GPIO%d, IN4=GPIO%d | EncB=GPIO%d/%d | CPR=%.1f DIR=%+d | SP=%.1f Kff=%.2f\n",
              motorB.pinIn1, motorB.pinIn2, motorB.pinEncA, motorB.pinEncB,
              motorB.countsPerRev, motorB.encoderDirectionSign, motorB.setpointRpm, motorB.kff);
-  dualPrintf("# MODE=PID (PI+FF) | Kp=%.2f Ki=%.2f Kd=%.2f | Ts=%lu ms | Auto-Halt=OFF\n",
-             motorA.kp, motorA.ki, motorA.kd, static_cast<unsigned long>(sampleTimeMs));
+  dualPrintf("# BOOT MODE=STOP (Safe) | Kp=%.2f Ki=%.2f Kd=%.2f | Ts=%lu ms | Failsafe=%s (%lums)\n",
+             motorA.kp, motorA.ki, motorA.kd, static_cast<unsigned long>(sampleTimeMs),
+             wsFailsafeEnabled ? "ON" : "OFF", static_cast<unsigned long>(wsFailsafeTimeoutMs));
+  dualPrintln("# Send 'pid' / 'sp=115' (WebSocket/WebUI/Serial) or press BOOT button to run.");
   dualPrintln("# =======================================================================");
 
   printHelp();
@@ -86,15 +143,20 @@ void setup() {
   lastTelemetryTimeUs = now;
   lastHeartbeatMs = millis();
 
-  controlMode = MODE_PID;
-  resetPidA();
-  resetPidB();
+  stopAllMotors(MODE_STOP);
+  initNetOtaWs();
 }
 
 // ============================================================================
-// MAIN LOOP (Deterministic Ts = 50 ms / 20 Hz, Clean PI + FF, 0% Auto-Cutoff)
+// MAIN LOOP (Deterministic Ts = 50 ms / 20 Hz, Clean PI + FF + Sync)
 // ============================================================================
 static void runControlTick(double dt) {
+  if (otaInProgress || controlMode == MODE_OTA) {
+    setMotorOutput(motorA, 0.0);
+    setMotorOutput(motorB, 0.0);
+    return;
+  }
+
   const EncoderSnapshot snapA = takeEncoderSnapshotA();
   const EncoderSnapshot snapB = takeEncoderSnapshotB();
   sampleRpmA(snapA, dt);
@@ -102,6 +164,7 @@ static void runControlTick(double dt) {
 
   switch (controlMode) {
     case MODE_PID:
+      updateCrossCoupledSync();
       runPidA(dt);
       runPidB(dt);
       break;
@@ -114,6 +177,7 @@ static void runControlTick(double dt) {
       break;
     case MODE_STOP:
     case MODE_CALIBRATE:
+    case MODE_OTA:
     default:
       setMotorOutput(motorA, 0.0);
       setMotorOutput(motorB, 0.0);
@@ -122,7 +186,14 @@ static void runControlTick(double dt) {
 }
 
 void loop() {
+  if (otaInProgress) {
+    vTaskDelay(pdMS_TO_TICKS(10));
+    return;
+  }
+
   pollSerialInput();
+  pollNetCommands();
+  checkWsFailsafe();
   pollBootButton();
   pollCandidatePinScanner();
 
@@ -133,6 +204,7 @@ void loop() {
     lastRpmTimeUs = (elapsedUs >= sampleTimeUs * 2) ? now : (lastRpmTimeUs + sampleTimeUs);
     lastLoopDt = dt;
     runControlTick(dt);
+    pushTelemetryFrameFromControlLoop();
   }
 
   const uint32_t nowMs = millis();

@@ -9,6 +9,7 @@
 #include <string.h>
 
 #include "config.h"
+#include "net_ota_ws.h"
 #include "pid_a.h"
 #include "pid_b.h"
 
@@ -31,6 +32,7 @@ void dualPrintln(const char *msg) {
   const size_t len = strlen(msg);
   writeDualSerial(msg, len, true);
   writeDualSerial("\n", 1, true);
+  wsEnqueueLogLine(msg);
 }
 
 void dualPrintf(const char *fmt, ...) {
@@ -44,6 +46,7 @@ void dualPrintf(const char *fmt, ...) {
                            ? static_cast<size_t>(n)
                            : (sizeof(buf) - 1);
     writeDualSerial(buf, len, true);
+    wsEnqueueLogLine(buf);
   }
 }
 
@@ -151,6 +154,13 @@ void initEncoderHardware() {
   attachInterrupt(digitalPinToInterrupt(ENCODER_A_CHB_PIN), onEncoderAChB, CHANGE);
   attachInterrupt(digitalPinToInterrupt(ENCODER_B_CHA_PIN), onEncoderBChA, CHANGE);
   attachInterrupt(digitalPinToInterrupt(ENCODER_B_CHB_PIN), onEncoderBChB, CHANGE);
+}
+
+void detachEncoderInterrupts() {
+  detachInterrupt(digitalPinToInterrupt(ENCODER_A_CHA_PIN));
+  detachInterrupt(digitalPinToInterrupt(ENCODER_A_CHB_PIN));
+  detachInterrupt(digitalPinToInterrupt(ENCODER_B_CHA_PIN));
+  detachInterrupt(digitalPinToInterrupt(ENCODER_B_CHB_PIN));
 }
 
 EncoderSnapshot takeEncoderSnapshotA() {
@@ -306,11 +316,12 @@ void setMotorOutput(MotorChannel &m, double command) {
                       static_cast<double>(PID_PWM_MAX));
   const long signedPwm = lround(command);
   m.pwmCommand = static_cast<double>(signedPwm);
-  const int pwm = static_cast<int>(labs(signedPwm));
+  const long hwSignedPwm = signedPwm * ((m.motorPwmSign >= 0) ? 1L : -1L);
+  const int pwm = static_cast<int>(labs(hwSignedPwm));
 
   if (pwm == 0) {
     writeMotorPwm(m, 0, 0);
-  } else if (signedPwm > 0) {
+  } else if (hwSignedPwm > 0) {
     writeMotorPwm(m, pwm, 0);
   } else {
     writeMotorPwm(m, 0, pwm);
@@ -337,6 +348,8 @@ const char *modeToString(ControlMode m) {
       return "SELF_TEST";
     case MODE_PID:
       return "PID";
+    case MODE_OTA:
+      return "OTA";
     default:
       return "UNKNOWN";
   }
@@ -358,6 +371,7 @@ const char *activeMotorsLabel() {
 void stopAllMotors(ControlMode nextMode) {
   resetPidA();
   resetPidB();
+  resetSyncReference();
   setMotorOutput(motorA, 0.0);
   setMotorOutput(motorB, 0.0);
   controlMode = nextMode;

@@ -6,8 +6,8 @@
 // 1. PIN CONFIGURATION — ESP32-S3 (N16R8) + L298N + 2x JGB37-545 (DO NOT CHANGE)
 // ============================================================================
 // --- Side A / Channel 1 (L298N OUT1 & OUT2) ---
-constexpr int L298N_IN1_PIN = 1;
-constexpr int L298N_IN2_PIN = 2;
+constexpr int L298N_IN1_PIN = 2;
+constexpr int L298N_IN2_PIN = 1;
 constexpr int L298N_ENA_PIN = -1;      // -1 = ENA jumper installed on L298N
 constexpr int ENCODER_A_CHA_PIN = 4;   // Left header GPIO 4
 constexpr int ENCODER_A_CHB_PIN = 5;   // Left header GPIO 5
@@ -55,11 +55,11 @@ constexpr double ENCODER_PPR = 16.0;           // Nominal Hall PPR (overridden b
 constexpr double ENCODER_DECODE_FACTOR = 4.0;  // 4x full quadrature decoding (both edges of ChA & ChB)
 constexpr double ENCODER_GEAR_RATIO = 30.0;    // Nominal 30:1 gearbox
 
-// Measured via hand-turn calibration (zero -> 5 turns -> caldone=5):
-//   Side A: -9360 counts / 5 turns = 1872.0 CPR, DIR = -1
-//   Side B: -9275 counts / 5 turns = 1855.0 CPR, DIR = -1
+// Verified mechanical 4x quadrature CPR (JGB37-545: 13 PPR * 4x * 36 = 1872 CPR).
+// Unified on both sides so PID does not force an artificial 0.92% speed bias;
+// use WHEEL_TRIM_B (CLI: trim=X) to compensate real tire/wheel diameter differences.
 constexpr double ENCODER_A_CPR_OVERRIDE = 1872.0;
-constexpr double ENCODER_B_CPR_OVERRIDE = 1855.0;
+constexpr double ENCODER_B_CPR_OVERRIDE = 1872.0;
 
 constexpr double DEFAULT_CALCULATED_CPR =
     ENCODER_PPR * ENCODER_DECODE_FACTOR * ENCODER_GEAR_RATIO;
@@ -69,7 +69,12 @@ constexpr double ENCODER_A_COUNTS_PER_REV =
 constexpr double ENCODER_B_COUNTS_PER_REV =
     (ENCODER_B_CPR_OVERRIDE > 0.0) ? ENCODER_B_CPR_OVERRIDE : DEFAULT_CALCULATED_CPR;
 
-constexpr int ENCODER_A_DIRECTION_SIGN = -1;
+// Physical motor direction & encoder sign (differential drive forward = +SP):
+//   - Motor A: CCW (ngược chiều kim đồng hồ), EncA counts + -> DIR_A = +1
+//   - Motor B: CW  (cùng chiều kim đồng hồ),  EncB counts - -> DIR_B = -1
+constexpr int MOTOR_A_PWM_SIGN = -1;
+constexpr int MOTOR_B_PWM_SIGN = 1;
+constexpr int ENCODER_A_DIRECTION_SIGN = 1;
 constexpr int ENCODER_B_DIRECTION_SIGN = -1;
 
 // Measured open-loop static curve (2026-11-28):
@@ -104,7 +109,19 @@ constexpr double PID_KP_DEFAULT = 0.70;
 constexpr double PID_KI_DEFAULT = 2.00;
 constexpr double PID_KD_DEFAULT = 0.00;
 constexpr double PID_INTEGRAL_LIMIT = 120.0;
-constexpr double PID_ANTI_WINDUP_KB = 3.0;  // Back-calculation gain (Kb * dt = 0.15 @ 50 ms)
+constexpr double PID_STALL_INTEGRAL_LIMIT = 15.0;  // Prevents 255 PWM jump when 12V switch turns on
+constexpr double PID_ANTI_WINDUP_KB = 3.0;         // Back-calculation gain (Kb * dt = 0.15 @ 50 ms)
+constexpr double PID_RAMP_RATE_RPM_PER_SEC = 230.0; // Soft-start: 0 -> 115 RPM in 0.5 s
+
+// Cross-Coupled Straight-Line Synchronization (balances pulse counts between A & B)
+constexpr bool SYNC_ENABLED_DEFAULT = true;
+constexpr double SYNC_KP_RPM_PER_COUNT = 0.015;    // 100 counts drift -> +/-1.5 RPM trim
+constexpr double SYNC_MAX_CORRECTION_RPM = 8.0;    // Smooth correction clamp
+constexpr double WHEEL_TRIM_B_DEFAULT = 1.000;     // Tire diameter trim (CLI: trim=X)
 
 // Single-stage EMA low-pass filter (low phase lag for early, smooth load response)
 constexpr double RPM_LPF_ALPHA = 0.35;
+
+// WebSocket supervision failsafe defaults (auto-stop if PC/Web client drops)
+constexpr bool WS_FAILSAFE_ENABLED_DEFAULT = true;
+constexpr uint32_t WS_FAILSAFE_TIMEOUT_MS_DEFAULT = 2500;

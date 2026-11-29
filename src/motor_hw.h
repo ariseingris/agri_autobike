@@ -18,6 +18,7 @@ void teleplotPrintf(const char *fmt, ...);
 
 // 4x Quadrature ISR Encoder & Atomic Snapshots
 void initEncoderHardware();
+void detachEncoderInterrupts();
 EncoderSnapshot takeEncoderSnapshotA();
 EncoderSnapshot takeEncoderSnapshotB();
 long readEncoderCountA();
